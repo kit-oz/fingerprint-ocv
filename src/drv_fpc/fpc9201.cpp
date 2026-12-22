@@ -304,9 +304,10 @@ protected:
                         const auto& attempt = stats.attempts[idx];
                         char part[192]{};
                         std::snprintf(part, sizeof(part),
-                            " a%d[fb=%d good=%d inl=%d ov=%.2f sc=%.3f %s]",
+                            " a%d[fb=%d model=%s good=%d inl=%d ov=%.2f sc=%.3f %s]",
                             idx,
                             attempt.transform.fallback ? 1 : 0,
+                            attempt.transform.model != nullptr ? attempt.transform.model : "-",
                             attempt.transform.good_matches,
                             attempt.transform.inliers,
                             attempt.overlap_ratio,

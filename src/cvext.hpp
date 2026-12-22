@@ -42,6 +42,7 @@ struct TransformStats {
     int good_matches{0};
     int inliers{0};
     bool fallback{false};
+    const char* model{nullptr};
     const char* failure{nullptr};
 };
 

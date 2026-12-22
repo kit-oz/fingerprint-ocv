@@ -16,6 +16,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <limits>
 
@@ -195,15 +196,32 @@ bool valid_homography(const cv::Mat& matrix, const cv::Size& src_size)
     return true;
 }
 
-bool estimate_transform(
+cv::Mat affine_to_homography(const cv::Mat& affine)
+{
+    if (affine.rows != 2 or affine.cols != 3) {
+        return cv::Mat{};
+    }
+    cv::Mat matrix = cv::Mat::eye(3, 3, CV_64F);
+    cv::Mat affine64{};
+    affine.convertTo(affine64, CV_64F);
+    for (int row = 0; row < 2; ++row) {
+        for (int col = 0; col < 3; ++col) {
+            matrix.at<double>(row, col) = affine64.at<double>(row, col);
+        }
+    }
+    return matrix;
+}
+
+bool match_features(
     const cv::Mat& img1,
     const cv::Mat& img2,
     const cv::Mat& mask1,
     const cv::Mat& mask2,
     const cv::Point2f& offset,
-    int min_match,
+    int min_good_matches,
     const FeatureAttempt& attempt,
-    cv::Mat& matrix,
+    std::vector<cv::Point2f>& dst_points,
+    std::vector<cv::Point2f>& src_points,
     TransformStats& stats)
 {
     stats = TransformStats{};
@@ -214,7 +232,7 @@ bool estimate_transform(
         return false;
     }
 
-    int required = std::max(min_match, kMinFeatureMatches);
+    int required = std::max(min_good_matches, 4);
 
     cv::Mat mask1_8u = mask_to_8u(mask1);
     if (not mask1.empty()) {
@@ -282,20 +300,37 @@ bool estimate_transform(
         return false;
     }
 
-    std::vector<cv::Point2f> good_points1{};
-    std::vector<cv::Point2f> good_points2{};
-    good_points1.reserve(good_matches.size());
-    good_points2.reserve(good_matches.size());
+    dst_points.clear();
+    src_points.clear();
+    dst_points.reserve(good_matches.size());
+    src_points.reserve(good_matches.size());
 
     for (const auto& match : good_matches) {
-        good_points1.push_back(keypoints1[match.queryIdx].pt + offset);
-        good_points2.push_back(keypoints2[match.trainIdx].pt);
+        dst_points.push_back(keypoints1[match.queryIdx].pt + offset);
+        src_points.push_back(keypoints2[match.trainIdx].pt);
+    }
+
+    return true;
+}
+
+bool estimate_homography_transform(
+    const std::vector<cv::Point2f>& src_points,
+    const std::vector<cv::Point2f>& dst_points,
+    const cv::Size& src_size,
+    int required_inliers,
+    cv::Mat& matrix,
+    TransformStats& stats)
+{
+    stats.model = "homography";
+    if (static_cast<int>(src_points.size()) < required_inliers) {
+        stats.failure = "few good matches";
+        return false;
     }
 
     cv::Mat inlier_mask{};
     cv::Mat homography = cv::findHomography(
-        good_points2,
-        good_points1,
+        src_points,
+        dst_points,
         cv::RANSAC,
         kRansacThreshold,
         inlier_mask,
@@ -308,18 +343,154 @@ bool estimate_transform(
     }
 
     stats.inliers = cv::countNonZero(inlier_mask);
-    if (stats.inliers < required) {
+    if (stats.inliers < required_inliers) {
         stats.failure = "few inliers";
         return false;
     }
-
-    if (not valid_homography(homography, img2.size())) {
+    if (not valid_homography(homography, src_size)) {
         stats.failure = "implausible transform";
         return false;
     }
 
     matrix = homography;
+    stats.failure = nullptr;
     return true;
+}
+
+bool estimate_similarity_transform(
+    const std::vector<cv::Point2f>& src_points,
+    const std::vector<cv::Point2f>& dst_points,
+    const cv::Size& src_size,
+    int required_inliers,
+    cv::Mat& matrix,
+    TransformStats& stats)
+{
+    stats.model = "similarity";
+    if (static_cast<int>(src_points.size()) < required_inliers or src_points.size() < 2) {
+        stats.failure = "few good matches";
+        return false;
+    }
+
+    cv::Mat inlier_mask{};
+    cv::Mat affine = cv::estimateAffinePartial2D(
+        src_points,
+        dst_points,
+        inlier_mask,
+        cv::RANSAC,
+        kRansacThreshold,
+        2000,
+        0.995,
+        10);
+
+    if (affine.empty() or inlier_mask.empty()) {
+        stats.failure = "similarity failed";
+        return false;
+    }
+
+    stats.inliers = cv::countNonZero(inlier_mask);
+    if (stats.inliers < required_inliers) {
+        stats.failure = "few inliers";
+        return false;
+    }
+
+    cv::Mat homography = affine_to_homography(affine);
+    if (homography.empty() or not valid_homography(homography, src_size)) {
+        stats.failure = "implausible transform";
+        return false;
+    }
+
+    matrix = homography;
+    stats.failure = nullptr;
+    return true;
+}
+
+bool estimate_affine_transform(
+    const std::vector<cv::Point2f>& src_points,
+    const std::vector<cv::Point2f>& dst_points,
+    const cv::Size& src_size,
+    int required_inliers,
+    cv::Mat& matrix,
+    TransformStats& stats)
+{
+    stats.model = "affine";
+    if (static_cast<int>(src_points.size()) < required_inliers or src_points.size() < 3) {
+        stats.failure = "few good matches";
+        return false;
+    }
+
+    cv::Mat inlier_mask{};
+    cv::Mat affine = cv::estimateAffine2D(
+        src_points,
+        dst_points,
+        inlier_mask,
+        cv::RANSAC,
+        kRansacThreshold,
+        2000,
+        0.995,
+        10);
+
+    if (affine.empty() or inlier_mask.empty()) {
+        stats.failure = "affine failed";
+        return false;
+    }
+
+    stats.inliers = cv::countNonZero(inlier_mask);
+    if (stats.inliers < required_inliers) {
+        stats.failure = "few inliers";
+        return false;
+    }
+
+    cv::Mat homography = affine_to_homography(affine);
+    if (homography.empty() or not valid_homography(homography, src_size)) {
+        stats.failure = "implausible transform";
+        return false;
+    }
+
+    matrix = homography;
+    stats.failure = nullptr;
+    return true;
+}
+
+bool estimate_transform(
+    const cv::Mat& img1,
+    const cv::Mat& img2,
+    const cv::Mat& mask1,
+    const cv::Mat& mask2,
+    const cv::Point2f& offset,
+    int min_match,
+    const FeatureAttempt& attempt,
+    cv::Mat& matrix,
+    TransformStats& stats)
+{
+    int required = std::max(min_match, kMinFeatureMatches);
+    std::vector<cv::Point2f> dst_points{};
+    std::vector<cv::Point2f> src_points{};
+    TransformStats feature_stats{};
+
+    if (not match_features(
+            img1,
+            img2,
+            mask1,
+            mask2,
+            offset,
+            required,
+            attempt,
+            dst_points,
+            src_points,
+            feature_stats))
+    {
+        stats = feature_stats;
+        return false;
+    }
+
+    stats = feature_stats;
+    return estimate_homography_transform(
+        src_points,
+        dst_points,
+        img2.size(),
+        required,
+        matrix,
+        stats);
 }
 
 } // namespace
@@ -477,54 +648,16 @@ bool match(
 {
     MatchStats result{};
     bool have_best = false;
+    cv::Mat fp_mask8 = mask_to_8u(fp_mask);
+    bool valid_fp_mask = (not fp_mask8.empty() and fp_mask8.size() == fingerprint.size());
 
-    for (const auto& attempt : kMatchAttempts) {
-        if (result.attempt_count >= static_cast<int>(result.attempts.size())) {
-            break;
-        }
-        AttemptStats attempt_stats{};
-        int attempt_index = result.attempt_count++;
+    auto evaluate_candidate = [&](const cv::Mat& matrix, const TransformStats& transform_stats) {
+        AttemptStats attempt{};
+        attempt.transform = transform_stats;
 
-        cv::Mat matrix{};
-        TransformStats transform_stats{};
-
-        if (not estimate_transform(
-                fingerprint,
-                partial,
-                fp_mask,
-                cv::Mat{},
-                cv::Point2f{0.0F, 0.0F},
-                min_match,
-                attempt,
-                matrix,
-                transform_stats))
-        {
-            attempt_stats.transform = transform_stats;
-            attempt_stats.failure = transform_stats.failure != nullptr ? transform_stats.failure : "no transform";
-            result.attempts[attempt_index] = attempt_stats;
-
-            if (not have_best) {
-                result.transform = transform_stats;
-                result.failure = attempt_stats.failure;
-                have_best = true;
-            }
-            continue;
-        }
-
-        attempt_stats.transform = transform_stats;
-
-        cv::Mat fp_mask8 = mask_to_8u(fp_mask);
-        if (fp_mask8.empty() or fp_mask8.size() != fingerprint.size()) {
-            attempt_stats.failure = "invalid mask";
-            result.attempts[attempt_index] = attempt_stats;
-            if (not have_best or attempt_stats.score > result.score) {
-                result.transform = attempt_stats.transform;
-                result.score = attempt_stats.score;
-                result.overlap_ratio = attempt_stats.overlap_ratio;
-                result.failure = attempt_stats.failure;
-                have_best = true;
-            }
-            continue;
+        if (not valid_fp_mask) {
+            attempt.failure = "invalid mask";
+            return attempt;
         }
 
         cv::Mat shadow{partial.size(), CV_32FC1};
@@ -538,34 +671,18 @@ bool match(
         cv::compare(transformed_mask, 0.5F, partial_mask8, cv::CMP_GT);
         int partial_area = cv::countNonZero(partial_mask8);
         if (partial_area == 0) {
-            attempt_stats.failure = "empty overlap";
-            result.attempts[attempt_index] = attempt_stats;
-            if (not have_best or attempt_stats.score > result.score) {
-                result.transform = attempt_stats.transform;
-                result.score = attempt_stats.score;
-                result.overlap_ratio = attempt_stats.overlap_ratio;
-                result.failure = attempt_stats.failure;
-                have_best = true;
-            }
-            continue;
+            attempt.failure = "empty overlap";
+            return attempt;
         }
 
         cv::Mat valid_mask{};
         cv::bitwise_and(fp_mask8, partial_mask8, valid_mask);
         int overlap_area = cv::countNonZero(valid_mask);
-        attempt_stats.overlap_ratio = static_cast<double>(overlap_area) / static_cast<double>(partial_area);
+        attempt.overlap_ratio = static_cast<double>(overlap_area) / static_cast<double>(partial_area);
 
-        if (overlap_area == 0 or attempt_stats.overlap_ratio < kMinMatchOverlapRatio) {
-            attempt_stats.failure = "too little overlap";
-            result.attempts[attempt_index] = attempt_stats;
-            if (not have_best or attempt_stats.score > result.score) {
-                result.transform = attempt_stats.transform;
-                result.score = attempt_stats.score;
-                result.overlap_ratio = attempt_stats.overlap_ratio;
-                result.failure = attempt_stats.failure;
-                have_best = true;
-            }
-            continue;
+        if (overlap_area == 0 or attempt.overlap_ratio < kMinMatchOverlapRatio) {
+            attempt.failure = "too little overlap";
+            return attempt;
         }
 
         cv::Mat dst_img{};
@@ -583,30 +700,169 @@ bool match(
             score = MSSIM(fpr, dst_img, valid_mask);
         }
 
-        attempt_stats.score = score[0];
+        attempt.score = score[0];
+        attempt.failure = attempt.score >= min_score ? nullptr : "low score";
+        return attempt;
+    };
 
-        if (attempt_stats.score >= min_score) {
-            attempt_stats.failure = nullptr;
-            result.attempts[attempt_index] = attempt_stats;
-            result.transform = attempt_stats.transform;
-            result.score = attempt_stats.score;
-            result.overlap_ratio = attempt_stats.overlap_ratio;
-            result.failure = nullptr;
-            if (stats != nullptr) {
-                *stats = result;
+    auto failure_rank = [](const char* failure) {
+        if (failure == nullptr) {
+            return 10;
+        }
+        if (std::strcmp(failure, "low score") == 0) {
+            return 9;
+        }
+        if (std::strcmp(failure, "too little overlap") == 0) {
+            return 8;
+        }
+        if (std::strcmp(failure, "empty overlap") == 0) {
+            return 7;
+        }
+        if (std::strcmp(failure, "few inliers") == 0) {
+            return 6;
+        }
+        if (std::strcmp(failure, "implausible transform") == 0) {
+            return 5;
+        }
+        if (std::strcmp(failure, "homography failed") == 0
+            or std::strcmp(failure, "similarity failed") == 0
+            or std::strcmp(failure, "affine failed") == 0)
+        {
+            return 4;
+        }
+        return 3;
+    };
+
+    auto better_attempt = [&](const AttemptStats& candidate, const AttemptStats& current) {
+        if (candidate.score != current.score) {
+            return candidate.score > current.score;
+        }
+        return failure_rank(candidate.failure) >= failure_rank(current.failure);
+    };
+
+    for (const auto& feature_attempt : kMatchAttempts) {
+        if (result.attempt_count >= static_cast<int>(result.attempts.size())) {
+            break;
+        }
+        int attempt_index = result.attempt_count++;
+
+        std::vector<cv::Point2f> dst_points{};
+        std::vector<cv::Point2f> src_points{};
+        TransformStats base_stats{};
+
+        if (not match_features(
+                fingerprint,
+                partial,
+                fp_mask,
+                cv::Mat{},
+                cv::Point2f{0.0F, 0.0F},
+                4,
+                feature_attempt,
+                dst_points,
+                src_points,
+                base_stats))
+        {
+            AttemptStats attempt{};
+            attempt.transform = base_stats;
+            attempt.failure = base_stats.failure != nullptr ? base_stats.failure : "no transform";
+            result.attempts[attempt_index] = attempt;
+
+            if (not have_best) {
+                result.transform = base_stats;
+                result.failure = attempt.failure;
+                have_best = true;
             }
-            return true;
+            continue;
         }
 
-        attempt_stats.failure = "low score";
-        result.attempts[attempt_index] = attempt_stats;
+        AttemptStats best_local{};
+        bool have_local = false;
 
-        if (not have_best or attempt_stats.score > result.score) {
-            result.transform = attempt_stats.transform;
-            result.score = attempt_stats.score;
-            result.overlap_ratio = attempt_stats.overlap_ratio;
-            result.failure = attempt_stats.failure;
-            have_best = true;
+        auto consider = [&](bool estimated, const cv::Mat& matrix, const TransformStats& model_stats) {
+            AttemptStats attempt{};
+            if (estimated) {
+                attempt = evaluate_candidate(matrix, model_stats);
+            } else {
+                attempt.transform = model_stats;
+                attempt.failure = model_stats.failure != nullptr ? model_stats.failure : "no transform";
+            }
+
+            if (attempt.failure == nullptr) {
+                result.attempts[attempt_index] = attempt;
+                result.transform = attempt.transform;
+                result.score = attempt.score;
+                result.overlap_ratio = attempt.overlap_ratio;
+                result.failure = nullptr;
+                if (stats != nullptr) {
+                    *stats = result;
+                }
+                return true;
+            }
+
+            if (not have_local or better_attempt(attempt, best_local)) {
+                best_local = attempt;
+                have_local = true;
+            }
+            return false;
+        };
+
+        cv::Mat matrix{};
+
+        if (static_cast<int>(src_points.size()) >= std::max(min_match, kMinFeatureMatches)) {
+            TransformStats model_stats = base_stats;
+            bool estimated = estimate_homography_transform(
+                src_points,
+                dst_points,
+                partial.size(),
+                std::max(min_match, kMinFeatureMatches),
+                matrix,
+                model_stats);
+            if (consider(estimated, matrix, model_stats)) {
+                return true;
+            }
+        }
+
+        if (static_cast<int>(src_points.size()) >= 4) {
+            TransformStats model_stats = base_stats;
+            matrix.release();
+            bool estimated = estimate_similarity_transform(
+                src_points,
+                dst_points,
+                partial.size(),
+                4,
+                matrix,
+                model_stats);
+            if (consider(estimated, matrix, model_stats)) {
+                return true;
+            }
+        }
+
+        if (static_cast<int>(src_points.size()) >= 5) {
+            TransformStats model_stats = base_stats;
+            matrix.release();
+            bool estimated = estimate_affine_transform(
+                src_points,
+                dst_points,
+                partial.size(),
+                5,
+                matrix,
+                model_stats);
+            if (consider(estimated, matrix, model_stats)) {
+                return true;
+            }
+        }
+
+        if (have_local) {
+            result.attempts[attempt_index] = best_local;
+            if (not have_best or better_attempt(best_local, AttemptStats{
+                    result.transform, result.score, result.overlap_ratio, result.failure}))
+            {
+                result.transform = best_local.transform;
+                result.score = best_local.score;
+                result.overlap_ratio = best_local.overlap_ratio;
+                result.failure = best_local.failure;
+                have_best = true;
+            }
         }
     }
 

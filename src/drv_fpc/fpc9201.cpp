@@ -288,13 +288,33 @@ protected:
 #endif
             if (_verify) {
                 bool ret = false;
+                cvext::MatchStats best{};
+                double best_score = -1.0;
                 _storage->foreach(_fingerprint._user, [&](auto& fingerprint){
                     if (not Fingerprint::is_any(_fingerprint._name) and _fingerprint._name != fingerprint._name) {
                         return false;
                     }
-                    ret = fingerprint.match(partial, GET_OPTION(float, "min-score"), GET_OPTION(bool, "filter-before-ssim"));
+                    cvext::MatchStats stats{};
+                    ret = fingerprint.match(
+                        partial,
+                        GET_OPTION(float, "min-score"),
+                        GET_OPTION(bool, "filter-before-ssim"),
+                        &stats);
+                    if (stats.score >= best_score) {
+                        best = stats;
+                        best_score = stats.score;
+                    }
                     return ret; // return 'true' to break loop
                 });
+
+                syslog(LOG_AUTH | LOG_INFO,
+                       "verify: match=%d score=%.3f good=%d inliers=%d fallback=%d failure=%s",
+                       ret ? 1 : 0,
+                       best.score,
+                       best.transform.good_matches,
+                       best.transform.inliers,
+                       best.transform.fallback ? 1 : 0,
+                       best.failure != nullptr ? best.failure : "-");
 
                 std::cout << "verify " << ret << std::endl;
 
@@ -305,13 +325,34 @@ protected:
                 return send_signal("verify-retry-scan", FALSE);
 
             }
-            auto ret = _fingerprint.merge(partial);
+            cvext::MergeStats merge_stats{};
+            auto ret = _fingerprint.merge(partial, &merge_stats);
 
             if (not ret) {
+                syslog(LOG_AUTH | LOG_INFO,
+                       "enroll merge rejected: %s (kp=%d/%d good=%d inliers=%d fallback=%d overlap=%.2f score=%.3f new=%.2f)",
+                       merge_stats.failure != nullptr ? merge_stats.failure : "unknown",
+                       merge_stats.transform.keypoints1,
+                       merge_stats.transform.keypoints2,
+                       merge_stats.transform.good_matches,
+                       merge_stats.transform.inliers,
+                       merge_stats.transform.fallback ? 1 : 0,
+                       merge_stats.overlap_ratio,
+                       merge_stats.overlap_score,
+                       merge_stats.new_area_ratio);
                 return send_signal("enroll-remove-and-retry", FALSE);
             }
             
             auto num_pixels = _fingerprint.total();
+            syslog(LOG_AUTH | LOG_INFO,
+                   "enroll merge accepted: area=%zu good=%d inliers=%d fallback=%d overlap=%.2f score=%.3f new=%.2f",
+                   num_pixels,
+                   merge_stats.transform.good_matches,
+                   merge_stats.transform.inliers,
+                   merge_stats.transform.fallback ? 1 : 0,
+                   merge_stats.overlap_ratio,
+                   merge_stats.overlap_score,
+                   merge_stats.new_area_ratio);
 
             auto min_area = GET_OPTION(size_t, "min-area");
 

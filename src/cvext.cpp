@@ -14,7 +14,11 @@ GNU Affero General Public License for more details.
 You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
+#include <algorithm>
+#include <cmath>
 #include <iostream>
+#include <limits>
+
 #include <opencv2/features2d.hpp>
 #include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
@@ -24,61 +28,295 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 namespace cvext {
 
-bool get_transform_matrix(const cv::Mat& img1, const cv::Mat& img2, cv::Mat& output, int min_match, cv::Point offset={0, 0})
-{
-    assert(img1.type() == CV_8UC1);
-    assert(img2.type() == CV_8UC1);
+namespace {
 
-    auto sift = cv::SIFT::create();
-    
+constexpr int kMinFeatureMatches = 6;
+constexpr double kRansacThreshold = 3.0;
+constexpr double kMinMergeOverlapRatio = 0.25;
+constexpr double kMinMergeNewAreaRatio = 0.01;
+constexpr double kMinMergeScore = 0.35;
+constexpr double kMinMatchOverlapRatio = 0.20;
+
+struct FeatureAttempt {
+    double contrast_threshold;
+    double ratio;
+    bool fallback;
+};
+
+// First try the conservative SIFT settings, then fall back to a denser
+// feature set for low-resolution / low-contrast frames.  The geometric
+// validation and MSSIM checks below still reject bad transforms.
+constexpr FeatureAttempt kFeatureAttempts[] {
+    {0.04, 0.75, false},
+    {0.02, 0.85, true},
+};
+
+cv::Mat mask_to_8u(const cv::Mat& mask)
+{
+    if (mask.empty()) {
+        return cv::Mat{};
+    }
+    cv::Mat result{};
+    if (mask.type() == CV_8UC1) {
+        cv::compare(mask, 0, result, cv::CMP_GT);
+        return result;
+    }
+    cv::Mat as_float{};
+    if (mask.type() == CV_32FC1) {
+        as_float = mask;
+    } else {
+        mask.convertTo(as_float, CV_32F);
+    }
+    cv::compare(as_float, 0.5F, result, cv::CMP_GT);
+    return result;
+}
+
+bool finite_matrix(const cv::Mat& m)
+{
+    for (int row = 0; row < m.rows; ++row) {
+        for (int col = 0; col < m.cols; ++col) {
+            if (not std::isfinite(m.at<double>(row, col))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool valid_homography(const cv::Mat& matrix, const cv::Size& src_size)
+{
+    if (matrix.rows != 3 or matrix.cols != 3) {
+        return false;
+    }
+    cv::Mat h{};
+    matrix.convertTo(h, CV_64F);
+    if (not finite_matrix(h)) {
+        return false;
+    }
+
+    const double width = static_cast<double>(src_size.width);
+    const double height = static_cast<double>(src_size.height);
+    if (width <= 0.0 or height <= 0.0) {
+        return false;
+    }
+
+    std::vector<cv::Point2d> src_points{
+        {0.0, 0.0},
+        {width, 0.0},
+        {width, height},
+        {0.0, height}
+    };
+
+    double min_w = std::numeric_limits<double>::max();
+    double max_w = 0.0;
+    double sign = 0.0;
+    for (const auto& p : src_points) {
+        double wi = h.at<double>(2, 0) * p.x + h.at<double>(2, 1) * p.y + h.at<double>(2, 2);
+        if (not std::isfinite(wi)) {
+            return false;
+        }
+        double abs_w = std::abs(wi);
+        if (abs_w < 1e-9) {
+            return false;
+        }
+        double current_sign = wi > 0.0 ? 1.0 : -1.0;
+        if (sign == 0.0) {
+            sign = current_sign;
+        } else if (current_sign != sign) {
+            // The line at infinity crosses the source quadrilateral.
+            return false;
+        }
+        min_w = std::min(min_w, abs_w);
+        max_w = std::max(max_w, abs_w);
+    }
+    if (min_w < max_w * 0.05) {
+        return false;
+    }
+
+    std::vector<cv::Point2d> dst_points{};
+    cv::perspectiveTransform(src_points, dst_points, h);
+    for (const auto& p : dst_points) {
+        if (not std::isfinite(p.x) or not std::isfinite(p.y)) {
+            return false;
+        }
+    }
+
+    auto edge = [&](int a, int b) { return dst_points[b] - dst_points[a]; };
+    auto cross = [](const cv::Point2d& a, const cv::Point2d& b) { return a.x * b.y - a.y * b.x; };
+    auto dot = [](const cv::Point2d& a, const cv::Point2d& b) { return a.x * b.x + a.y * b.y; };
+    auto norm2 = [](const cv::Point2d& a) { return a.x * a.x + a.y * a.y; };
+
+    auto e0 = edge(0, 1);
+    auto e1 = edge(1, 2);
+    auto e2 = edge(2, 3);
+    auto e3 = edge(3, 0);
+
+    // Reject reflections, folds and strongly non-convex mappings.
+    if (cross(e0, e1) <= 0.0 or cross(e1, e2) <= 0.0
+        or cross(e2, e3) <= 0.0 or cross(e3, e0) <= 0.0)
+    {
+        return false;
+    }
+
+    double len0 = std::sqrt(norm2(e0));
+    double len1 = std::sqrt(norm2(e1));
+    double len2 = std::sqrt(norm2(e2));
+    double len3 = std::sqrt(norm2(e3));
+    if (len0 <= 1e-6 or len1 <= 1e-6 or len2 <= 1e-6 or len3 <= 1e-6) {
+        return false;
+    }
+
+    // Frames from the same sensor have the same pixel scale.  Allow small
+    // pressure/skin deformation, but reject wild homographies.
+    double sx = len0 / width;
+    double sy = len3 / height;
+    if (sx < 0.55 or sx > 1.8 or sy < 0.55 or sy > 1.8) {
+        return false;
+    }
+    if (std::max(sx, sy) / std::min(sx, sy) > 1.8) {
+        return false;
+    }
+    if (len0 / len2 > 2.2 or len2 / len0 > 2.2) {
+        return false;
+    }
+    if (len1 / len3 > 2.2 or len3 / len1 > 2.2) {
+        return false;
+    }
+    if (std::abs(dot(e0, e3)) / (len0 * len3) > 0.65) {
+        return false;
+    }
+
+    return true;
+}
+
+bool estimate_transform(
+    const cv::Mat& img1,
+    const cv::Mat& img2,
+    const cv::Mat& mask1,
+    const cv::Mat& mask2,
+    const cv::Point2f& offset,
+    int min_match,
+    const FeatureAttempt& attempt,
+    cv::Mat& matrix,
+    TransformStats& stats)
+{
+    stats = TransformStats{};
+    stats.fallback = attempt.fallback;
+
+    if (img1.empty() or img2.empty() or img1.type() != CV_8UC1 or img2.type() != CV_8UC1) {
+        stats.failure = "unsupported image";
+        return false;
+    }
+
+    int required = std::max(min_match, kMinFeatureMatches);
+
+    cv::Mat mask1_8u = mask_to_8u(mask1);
+    if (not mask1.empty()) {
+        if (mask1_8u.size() != img1.size() or cv::countNonZero(mask1_8u) == 0) {
+            stats.failure = "invalid mask";
+            return false;
+        }
+    }
+    cv::Mat mask2_8u = mask_to_8u(mask2);
+    if (not mask2.empty()) {
+        if (mask2_8u.size() != img2.size() or cv::countNonZero(mask2_8u) == 0) {
+            stats.failure = "invalid mask";
+            return false;
+        }
+    }
+
+    auto sift = cv::SIFT::create(0, 3, attempt.contrast_threshold, 10, 1.6);
+
     std::vector<cv::KeyPoint> keypoints1{};
     std::vector<cv::KeyPoint> keypoints2{};
     cv::Mat descriptors1{};
     cv::Mat descriptors2{};
 
-    sift->detectAndCompute(img1, {}, keypoints1, descriptors1);
-    sift->detectAndCompute(img2, {}, keypoints2, descriptors2);
+    sift->detectAndCompute(img1, mask1_8u, keypoints1, descriptors1);
+    sift->detectAndCompute(img2, mask2_8u, keypoints2, descriptors2);
 
-    std::vector<cv::Point> points1{};
-    std::vector<cv::Point> points2{};
+    stats.keypoints1 = static_cast<int>(keypoints1.size());
+    stats.keypoints2 = static_cast<int>(keypoints2.size());
 
-    std::for_each(keypoints1.begin(), keypoints1.end(), [&](cv::KeyPoint& keypoint){
-        points1.push_back(keypoint.pt);
-    });
+    if (descriptors1.empty() or descriptors2.empty()
+        or static_cast<int>(keypoints1.size()) < required
+        or static_cast<int>(keypoints2.size()) < required)
+    {
+        stats.failure = "few keypoints";
+        return false;
+    }
 
-    std::for_each(keypoints2.begin(), keypoints2.end(), [&](cv::KeyPoint& keypoint){
-        points2.push_back(keypoint.pt);
-    });
-
-    auto bf_matcher = cv::BFMatcher::create();
+    auto bf_matcher = cv::BFMatcher::create(cv::NORM_L2);
     std::vector<std::vector<cv::DMatch>> matches{};
     bf_matcher->knnMatch(descriptors1, descriptors2, matches, 2);
 
-    std::vector<std::pair<size_t, size_t>> good_idx{};
-    for(auto& vpair : matches) {
-        auto& match1 = vpair.at(0);
-        auto& match2 = vpair.at(1);
+    std::vector<cv::DMatch> good_matches{};
+    good_matches.reserve(matches.size());
 
-        if (match1.distance < (0.6F * match2.distance)) {
-            good_idx.emplace_back(match1.queryIdx, match1.trainIdx);
+    for (const auto& vpair : matches) {
+        if (vpair.size() < 2) {
+            continue;
+        }
+        const auto& first = vpair[0];
+        const auto& second = vpair[1];
+        if (first.queryIdx < 0 or first.trainIdx < 0
+            or first.queryIdx >= static_cast<int>(keypoints1.size())
+            or first.trainIdx >= static_cast<int>(keypoints2.size()))
+        {
+            continue;
+        }
+        if (first.distance < attempt.ratio * second.distance) {
+            good_matches.push_back(first);
         }
     }
 
-    if (good_idx.size() < min_match) {
+    stats.good_matches = static_cast<int>(good_matches.size());
+    if (static_cast<int>(good_matches.size()) < required) {
+        stats.failure = "few good matches";
         return false;
     }
 
     std::vector<cv::Point2f> good_points1{};
     std::vector<cv::Point2f> good_points2{};
+    good_points1.reserve(good_matches.size());
+    good_points2.reserve(good_matches.size());
 
-    std::for_each(good_idx.begin(), good_idx.end(), [&](std::pair<size_t, size_t> point){
-        good_points1.push_back(points1[point.first] + offset);
-        good_points2.push_back(points2[point.second]);
-    });
+    for (const auto& match : good_matches) {
+        good_points1.push_back(keypoints1[match.queryIdx].pt + offset);
+        good_points2.push_back(keypoints2[match.trainIdx].pt);
+    }
 
-    output = cv::findHomography(good_points2, good_points1, cv::RANSAC, 4);
-    return not output.empty();
+    cv::Mat inlier_mask{};
+    cv::Mat homography = cv::findHomography(
+        good_points2,
+        good_points1,
+        cv::RANSAC,
+        kRansacThreshold,
+        inlier_mask,
+        2000,
+        0.995);
+
+    if (homography.empty() or inlier_mask.empty()) {
+        stats.failure = "homography failed";
+        return false;
+    }
+
+    stats.inliers = cv::countNonZero(inlier_mask);
+    if (stats.inliers < required) {
+        stats.failure = "few inliers";
+        return false;
+    }
+
+    if (not valid_homography(homography, img2.size())) {
+        stats.failure = "implausible transform";
+        return false;
+    }
+
+    matrix = homography;
+    return true;
 }
+
+} // namespace
 
 cv::Mat garbor_filter(
     cv::Mat& img, 
@@ -222,144 +460,299 @@ cv::Scalar MSSIM(cv::Mat& img1, cv::Mat& img2, cv::InputArray mask)
     return cv::mean(ssim_map, mask);
 }
 
-bool match(const cv::Mat& fingerprint, const cv::Mat& fp_mask, const cv::Mat& partial, int min_match, double min_score, bool filter)
+bool match(
+    const cv::Mat& fingerprint,
+    const cv::Mat& fp_mask,
+    const cv::Mat& partial,
+    int min_match,
+    double min_score,
+    bool filter,
+    MatchStats* stats)
 {
-    cv::Mat matrix{};
+    MatchStats best{};
+    bool have_best = false;
 
-    auto ret = cvext::get_transform_matrix(fingerprint, partial, matrix, min_match);
-    if (not ret) {
-        return  false;
+    for (const auto& attempt : kFeatureAttempts) {
+        cv::Mat matrix{};
+        TransformStats transform_stats{};
+
+        if (not estimate_transform(
+                fingerprint,
+                partial,
+                fp_mask,
+                cv::Mat{},
+                cv::Point2f{0.0F, 0.0F},
+                min_match,
+                attempt,
+                matrix,
+                transform_stats))
+        {
+            if (not have_best) {
+                best = MatchStats{};
+                best.transform = transform_stats;
+                best.failure = transform_stats.failure != nullptr ? transform_stats.failure : "no transform";
+                have_best = true;
+            }
+            continue;
+        }
+
+        MatchStats current{};
+        current.transform = transform_stats;
+
+        cv::Mat fp_mask8 = mask_to_8u(fp_mask);
+        if (fp_mask8.empty() or fp_mask8.size() != fingerprint.size()) {
+            current.failure = "invalid mask";
+            if (not have_best or current.score > best.score) {
+                best = current;
+                have_best = true;
+            }
+            continue;
+        }
+
+        cv::Mat shadow{partial.size(), CV_32FC1};
+        shadow.setTo(1.0F);
+
+        cv::Mat transformed_mask{};
+        cv::warpPerspective(shadow, transformed_mask, matrix, fingerprint.size());
+        transformed_mask.setTo(0.0F, transformed_mask < 0.999F);
+
+        cv::Mat partial_mask8{};
+        cv::compare(transformed_mask, 0.5F, partial_mask8, cv::CMP_GT);
+        int partial_area = cv::countNonZero(partial_mask8);
+        if (partial_area == 0) {
+            current.failure = "empty overlap";
+            if (not have_best or current.score > best.score) {
+                best = current;
+                have_best = true;
+            }
+            continue;
+        }
+
+        cv::Mat valid_mask{};
+        cv::bitwise_and(fp_mask8, partial_mask8, valid_mask);
+        int overlap_area = cv::countNonZero(valid_mask);
+        current.overlap_ratio = static_cast<double>(overlap_area) / static_cast<double>(partial_area);
+
+        if (overlap_area == 0 or current.overlap_ratio < kMinMatchOverlapRatio) {
+            current.failure = "too little overlap";
+            if (not have_best or current.score > best.score) {
+                best = current;
+                have_best = true;
+            }
+            continue;
+        }
+
+        cv::Mat dst_img{};
+        cv::warpPerspective(partial, dst_img, matrix, fingerprint.size());
+
+        cv::Mat fpr{fingerprint.size(), fingerprint.type(), cv::Scalar(0)};
+        fingerprint.copyTo(fpr, valid_mask);
+
+        cv::Scalar score{};
+        if (filter) {
+            auto fpr_g = garbor_filter_block_wise(fpr, 32, 24);
+            auto dst_g = garbor_filter_block_wise(dst_img, 32, 24);
+            score = MSSIM(fpr_g, dst_g, valid_mask);
+        } else {
+            score = MSSIM(fpr, dst_img, valid_mask);
+        }
+
+        current.score = score[0];
+
+        if (current.score >= min_score) {
+            current.failure = nullptr;
+            if (stats != nullptr) {
+                *stats = current;
+            }
+            return true;
+        }
+
+        current.failure = "low score";
+        if (not have_best or current.score > best.score) {
+            best = current;
+            have_best = true;
+        }
     }
-    
-    cv::Mat shadow{partial.size(), CV_32F};
-    shadow.setTo(1.0F);
 
-    cv::Mat dst_img{};
-    cv::Mat dst_mask{};
-
-    cv::warpPerspective(partial, dst_img, matrix, fingerprint.size());
-    cv::warpPerspective(shadow, dst_mask, matrix, fingerprint.size());
-
-    dst_mask.setTo(0.0F, fp_mask==0);
-
-    cv::Mat fpr{};
-    fingerprint.copyTo(fpr, dst_mask > 0);
-
-    cv::Scalar score{};
-
-    if (filter) {
-        auto fpr_g = cvext::garbor_filter_block_wise(fpr, 32, 24);
-        auto dst_g = cvext::garbor_filter_block_wise(dst_img, 32, 24);
-
-        score = MSSIM(fpr_g, dst_g, dst_mask > 0);
-
-    } else {
-        score = MSSIM(fpr, dst_img, dst_mask > 0);
+    if (stats != nullptr) {
+        *stats = best;
     }
-
-    return score[0] >= min_score;
+    return false;
 }
 
-bool merge(const cv::Mat& img1, const cv::Mat& mask1, const cv::Mat& img2, cv::Mat& output, cv::Mat& output_mask) 
+bool merge(
+    const cv::Mat& img1,
+    const cv::Mat& mask1,
+    const cv::Mat& img2,
+    cv::Mat& output,
+    cv::Mat& output_mask,
+    MergeStats* stats)
 {
-    cv::Mat matrix{};
+    MergeStats best{};
+    bool have_best = false;
 
-    auto offset = cv::Point(img2.size());
-    
-    auto ret = get_transform_matrix(img1, img2, matrix, 4, offset);
-    if (not ret) {
+    if (img1.empty() or img2.empty() or img1.type() != CV_8UC1 or img2.type() != CV_8UC1) {
+        best.failure = "unsupported image";
+        if (stats != nullptr) {
+            *stats = best;
+        }
         return false;
     }
 
-    cv::Size dst_size = img1.size() + img2.size() * 2;
-
-    // process img1
-    cv::Mat new_img1 = cv::Mat::zeros(dst_size, img1.type());
-    cv::Mat weights1{dst_size, CV_32FC1};
-    weights1.setTo(0.0F);
-    
-    img1.copyTo(new_img1({offset.y, offset.y + img1.rows}, {offset.x, offset.x + img1.cols}));
-    mask1.copyTo(weights1({offset.y, offset.y + img1.rows}, {offset.x, offset.x + img1.cols}));
-
-    // generate mask2
-    cv::Mat img2_shadow{img2.size(), CV_32FC1};
-    img2_shadow.setTo(1.0F);
-    
-    cv::Mat weights2;
-    cv::warpPerspective(img2_shadow, weights2, matrix, dst_size);
-    weights2.setTo(0.0F, weights2 < 1.0F);
-
-    // transform img2
-    cv::Mat new_img2{};
-    cv::warpPerspective(img2, new_img2, matrix, dst_size);
-
-    // blend
-    cv::Mat overlap{};
-    cv::add(weights1, weights2, overlap);
-
-    auto score = MSSIM(new_img1, new_img2, overlap == 2)[0];
-    if (score < 0.3) {
+    cv::Mat mask1_8u = mask_to_8u(mask1);
+    if (mask1_8u.empty() or mask1_8u.size() != img1.size() or cv::countNonZero(mask1_8u) == 0) {
+        best.failure = "invalid mask";
+        if (stats != nullptr) {
+            *stats = best;
+        }
         return false;
     }
 
-    weights1.setTo(0.9F, overlap == 2);
-    weights2.setTo(0.1F, overlap == 2);
+    const cv::Point offset{img2.cols, img2.rows};
+    const cv::Point2f offset_f{static_cast<float>(offset.x), static_cast<float>(offset.y)};
 
-    cv::blendLinear(new_img1, new_img2, weights1, weights2, new_img1);
+    for (const auto& attempt : kFeatureAttempts) {
+        cv::Mat matrix{};
+        TransformStats transform_stats{};
 
-    // merge mask
-    cv::add(weights1, weights2, weights1);
+        if (not estimate_transform(
+                img1,
+                img2,
+                mask1,
+                cv::Mat{},
+                offset_f,
+                kMinFeatureMatches,
+                attempt,
+                matrix,
+                transform_stats))
+        {
+            if (not have_best) {
+                best = MergeStats{};
+                best.transform = transform_stats;
+                best.failure = transform_stats.failure != nullptr ? transform_stats.failure : "no transform";
+                have_best = true;
+            }
+            continue;
+        }
 
-    // resize
-    cv::Vec2f data[] = {
-        {0.0F, 0.0F},
-        {0.0F, (float)img2.rows},
-        {(float)img2.cols, (float)img2.rows},
-        {(float)img2.cols, 0.0F} 
-    };
+        MergeStats current{};
+        current.transform = transform_stats;
 
-    cv::Mat corners{cv::Size(1,4), CV_32FC2, data};
+        cv::Size dst_size{
+            img1.cols + img2.cols * 2,
+            img1.rows + img2.rows * 2
+        };
 
-    cv::Mat transformed_corners{};
-    cv::perspectiveTransform(corners, transformed_corners, matrix);
+        cv::Mat new_img1 = cv::Mat::zeros(dst_size, img1.type());
+        cv::Mat existing_mask8 = cv::Mat::zeros(dst_size, CV_8UC1);
+        cv::Rect existing_roi{offset.x, offset.y, img1.cols, img1.rows};
+        img1.copyTo(new_img1(existing_roi));
+        mask1_8u.copyTo(existing_mask8(existing_roi));
 
-    auto left = std::min(transformed_corners.at<float>(0, 0), 
-        std::min(transformed_corners.at<float>(1, 0), 
-        std::min(transformed_corners.at<float>(2, 0), 
-        transformed_corners.at<float>(3, 0))));
-    auto top = std::min(transformed_corners.at<float>(0, 1), 
-        std::min(transformed_corners.at<float>(1, 1), 
-        std::min(transformed_corners.at<float>(2, 1), 
-        transformed_corners.at<float>(3, 1))));
-    auto right = std::max(transformed_corners.at<float>(0, 0), 
-        std::max(transformed_corners.at<float>(1, 0), 
-        std::max(transformed_corners.at<float>(2, 0), 
-        transformed_corners.at<float>(3, 0))));
-    auto bottom = std::max(transformed_corners.at<float>(0, 1), 
-        std::max(transformed_corners.at<float>(1, 1), 
-        std::max(transformed_corners.at<float>(2, 1), 
-        transformed_corners.at<float>(3, 1))));
+        cv::Mat img2_shadow{img2.size(), CV_32FC1};
+        img2_shadow.setTo(1.0F);
+        cv::Mat transformed_mask{};
+        cv::warpPerspective(img2_shadow, transformed_mask, matrix, dst_size);
+        transformed_mask.setTo(0.0F, transformed_mask < 0.999F);
 
-    auto left1 = offset.x;
-    auto top1 = offset.y;
-    auto right1 = offset.x + img1.cols;
-    auto bottom1 = offset.y + img1.rows;
-    if (left < left1) {
-        left1 = left;
+        cv::Mat transformed_mask8{};
+        cv::compare(transformed_mask, 0.5F, transformed_mask8, cv::CMP_GT);
+        int transformed_area = cv::countNonZero(transformed_mask8);
+        if (transformed_area == 0) {
+            current.failure = "empty transform";
+            if (not have_best or current.overlap_score > best.overlap_score) {
+                best = current;
+                have_best = true;
+            }
+            continue;
+        }
+
+        cv::Mat overlap8{};
+        cv::bitwise_and(existing_mask8, transformed_mask8, overlap8);
+        int overlap_area = cv::countNonZero(overlap8);
+        current.overlap_ratio = static_cast<double>(overlap_area) / static_cast<double>(transformed_area);
+
+        if (overlap_area == 0 or current.overlap_ratio < kMinMergeOverlapRatio) {
+            current.failure = "too little overlap";
+            if (not have_best or current.overlap_score > best.overlap_score) {
+                best = current;
+                have_best = true;
+            }
+            continue;
+        }
+
+        cv::Mat existing_not8{};
+        cv::bitwise_not(existing_mask8, existing_not8);
+        cv::Mat new_only8{};
+        cv::bitwise_and(existing_not8, transformed_mask8, new_only8);
+        int new_area = cv::countNonZero(new_only8);
+        current.new_area_ratio = static_cast<double>(new_area) / static_cast<double>(transformed_area);
+
+        if (new_area == 0 or current.new_area_ratio < kMinMergeNewAreaRatio) {
+            current.failure = "no new area";
+            if (not have_best or current.overlap_score > best.overlap_score) {
+                best = current;
+                have_best = true;
+            }
+            continue;
+        }
+
+        cv::Mat new_img2{};
+        cv::warpPerspective(img2, new_img2, matrix, dst_size);
+
+        double overlap_score = MSSIM(new_img1, new_img2, overlap8)[0];
+        current.overlap_score = overlap_score;
+        if (overlap_score < kMinMergeScore) {
+            current.failure = "low overlap score";
+            if (not have_best or current.overlap_score > best.overlap_score) {
+                best = current;
+                have_best = true;
+            }
+            continue;
+        }
+
+        cv::Mat output_canvas = cv::Mat::zeros(dst_size, img1.type());
+        new_img1.copyTo(output_canvas, existing_mask8);
+        new_img2.copyTo(output_canvas, new_only8);
+
+        double new_weight = std::clamp(
+            (overlap_score - kMinMergeScore) / (0.75 - kMinMergeScore) * 0.5,
+            0.15,
+            0.5);
+
+        cv::Mat overlap_blend{};
+        cv::addWeighted(new_img1, 1.0 - new_weight, new_img2, new_weight, 0.0, overlap_blend);
+        overlap_blend.copyTo(output_canvas, overlap8);
+
+        cv::Mat union8{};
+        cv::bitwise_or(existing_mask8, transformed_mask8, union8);
+        cv::Rect roi = cv::boundingRect(union8);
+        if (roi.width <= 0 or roi.height <= 0) {
+            current.failure = "empty result";
+            if (not have_best or current.overlap_score > best.overlap_score) {
+                best = current;
+                have_best = true;
+            }
+            continue;
+        }
+
+        cv::Mat output_mask_full = cv::Mat::zeros(dst_size, CV_32FC1);
+        output_mask_full.setTo(1.0F, union8);
+
+        output = output_canvas(roi).clone();
+        output_mask = output_mask_full(roi).clone();
+        current.failure = nullptr;
+
+        if (stats != nullptr) {
+            *stats = current;
+        }
+        return true;
     }
-    if (right > right1) {
-        right1 = right;
-    }
-    if (top < top1) {
-        top1 = top;
-    }
-    if (bottom > bottom1) {
-        bottom1 = bottom;
-    }
 
-    output = new_img1(cv::Range{top1, bottom1}, cv::Range{left1, right1});
-    output_mask = weights1(cv::Range{top1, bottom1}, cv::Range{left1, right1});;
-    return true;
+    if (stats != nullptr) {
+        *stats = best;
+    }
+    return false;
 }
 
 }

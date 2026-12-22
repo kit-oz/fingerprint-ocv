@@ -34,9 +34,33 @@ void gamma(const cv::Mat& input, cv::Mat& output, double gamma)
     }
 }
 
-bool merge(const cv::Mat& img1, const cv::Mat& mask1, const cv::Mat& img2, cv::Mat& output, cv::Mat& output_mask);
+struct TransformStats {
+    int keypoints1{0};
+    int keypoints2{0};
+    int good_matches{0};
+    int inliers{0};
+    bool fallback{false};
+    const char* failure{nullptr};
+};
 
-bool match(const cv::Mat& fingerprint, const cv::Mat& fp_mask, const cv::Mat& partial, int min_match, double min_score, bool filter);
+struct MergeStats {
+    TransformStats transform{};
+    double overlap_score{0.0};
+    double overlap_ratio{0.0};
+    double new_area_ratio{0.0};
+    const char* failure{nullptr};
+};
+
+struct MatchStats {
+    TransformStats transform{};
+    double score{0.0};
+    double overlap_ratio{0.0};
+    const char* failure{nullptr};
+};
+
+bool merge(const cv::Mat& img1, const cv::Mat& mask1, const cv::Mat& img2, cv::Mat& output, cv::Mat& output_mask, MergeStats* stats = nullptr);
+
+bool match(const cv::Mat& fingerprint, const cv::Mat& fp_mask, const cv::Mat& partial, int min_match, double min_score, bool filter, MatchStats* stats = nullptr);
 
 }
 

@@ -40,8 +40,8 @@ struct Fingerprint
     Fingerprint& operator =(Fingerprint&&) = default;
     Fingerprint& operator =(const Fingerprint&) = default;
 
-    bool merge(const cv::Mat& img);
-    bool match(const cv::Mat& img, float min_score, bool filter) const;
+    bool merge(const cv::Mat& img, cvext::MergeStats* stats = nullptr);
+    bool match(const cv::Mat& img, float min_score, bool filter, cvext::MatchStats* stats = nullptr) const;
 
     size_t total() const;
 

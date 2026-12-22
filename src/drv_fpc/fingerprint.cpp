@@ -30,17 +30,20 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 namespace fpc {
 using namespace std::string_literals;
 
-bool Fingerprint::merge(const cv::Mat& img)
+bool Fingerprint::merge(const cv::Mat& img, cvext::MergeStats* stats)
 {
     if (_fingerprint.empty()) {
         _fingerprint = img;
         _mask.create(_fingerprint.size(), CV_32F);
         _mask.setTo(1.0F);
+        if (stats != nullptr) {
+            *stats = cvext::MergeStats{};
+        }
         return true;
     }
     cv::Mat output{};
     cv::Mat mask{};
-    auto ret = cvext::merge(_fingerprint, _mask, img, output, mask);
+    auto ret = cvext::merge(_fingerprint, _mask, img, output, mask, stats);
     if (not ret) {
         return false;
     }
@@ -49,9 +52,9 @@ bool Fingerprint::merge(const cv::Mat& img)
     return true;
 }
 
-bool Fingerprint::match(const cv::Mat &img, float min_score, bool filter) const
+bool Fingerprint::match(const cv::Mat &img, float min_score, bool filter, cvext::MatchStats* stats) const
 {
-    return cvext::match(_fingerprint, _mask, img, 4, min_score, filter);
+    return cvext::match(_fingerprint, _mask, img, 6, min_score, filter, stats);
 }
 
 size_t Fingerprint::total() const

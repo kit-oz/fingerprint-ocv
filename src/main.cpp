@@ -16,6 +16,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
 #include <syslog.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <cstring>
 
@@ -51,6 +52,14 @@ const std::array<Argument, 6> arguments
 }};
 
 #define OPT(t, n) config.check<RecordImmediate<t>>(n)->get_value()
+
+static error::Error loop_error_handler(Loop&, TaskPtr&, const error::Error& error)
+{
+    syslog(LOG_AUTH | LOG_ERR, "unhandled task error: %s (%d), exiting for clean restart",
+           error.message(), error.value());
+    _exit(1);
+    return error;
+}
 
 int main(int argc, const char* argv[])
 {
@@ -100,6 +109,7 @@ int main(int argc, const char* argv[])
     
     libevent::EventEngineLibevent eve(false);
     Loop loop(&eve);
+    loop.set_error_handler(loop_error_handler);
 
     AsyncDBus dbus{eve, conn};
     AsyncUSB usb{eve};

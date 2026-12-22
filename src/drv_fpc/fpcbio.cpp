@@ -14,6 +14,8 @@ GNU Affero General Public License for more details.
 You should have received a copy of the GNU Affero General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 */
+#include <stdexcept>
+
 #include <openssl/bio.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -38,7 +40,7 @@ BIOPipe::BIOPipe()
 
     if (context_server == nullptr) {
         ERR_print_errors_fp(stderr);
-        abort();
+        throw std::runtime_error("failed to create OpenSSL server context");
     }
 
     SSL_CTX_set_options(context_server, SSL_OP_NO_COMPRESSION);

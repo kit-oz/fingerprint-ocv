@@ -97,6 +97,13 @@ struct FPCEvent
 
 static void start(fingerpp::Manager* manager, fingerpp::USBDeviceInfo* info, USBDeviceHandle&& handle);
 
+[[noreturn]] static void fatal_restart(const char* context, const error::Error& error)
+{
+    syslog(LOG_AUTH | LOG_ERR, "%s: %s (%d), exiting for clean restart",
+           context, error.message(), error.value());
+    _exit(1);
+}
+
 static
 cv::Mat load_data_and_proc(const std::vector<unsigned char>& pixels)
 {
@@ -208,14 +215,14 @@ protected:
     Async handle_error(const error::Error& error) override {
         auto state = AsyncRoutine::handle_error(error);
         if (state == ControlState::Raise) {
-            if (error.category() == category_awaitable()) {
-                switch(error.as<ErrorAwaitable>()) {
-                    case jinx::ErrorAwaitable::Cancelled:
-                        return async_return();
-                    default:
-                        break;
-                }
+            if (error.category() == category_awaitable()
+                and error.as<ErrorAwaitable>() == ErrorAwaitable::Cancelled)
+            {
+                return async_return();
             }
+            syslog(LOG_AUTH | LOG_WARNING, "enroll/verify task error: %s (%d)",
+                   error.message(), error.value());
+            return async_return();
         }
         return state;
     }
@@ -366,7 +373,7 @@ struct MessageData {
             auto ret = dbus_message_allocate_data_slot(&slot);
             if (ret == FALSE) {
                 jinx_log_error() << "out of memory\n";
-                abort();
+                throw std::runtime_error("unable to allocate D-Bus message data slot");
             }
         }
         return slot;
@@ -1206,14 +1213,9 @@ public:
             return state;
         }
 
-        // Handle SSL/TLS errors gracefully - don't crash on connection reset
-        if (error.category() == jinx::openssl::category_openssl()) {
-            _buffers.clear();
-            _buffer.reset();
-            return async_return();
-        }
-
-        return state;
+        _buffers.clear();
+        _buffer.reset();
+        fatal_restart("TLS reader error", error);
     }
 
     void async_finalize() noexcept override {
@@ -1248,8 +1250,9 @@ public:
 
             auto buf = front->slice_for_consumer();
             if (buf._size < sizeof(fpc_event)) {
-                jinx_log_error() << "invalid data length\n";
-                abort();
+                syslog(LOG_AUTH | LOG_ERR, "invalid TLS event data length");
+                _event_queue->reset();
+                return async_return();
             }
 
             const auto* event = reinterpret_cast<const fpc_event*>(buf.data());
@@ -1347,15 +1350,7 @@ protected:
             return state;
         }
 
-        // Handle ALL USB errors gracefully - don't let them propagate
-        if (error.category() == jinx::usb::category_usb() ||
-            error.category() == jinx::usb::category_transfer()) {
-            _event_queue->reset();
-            return async_return();
-        }
-
-        // For non-USB errors, rethrow
-        return state;
+        fatal_restart("USB input error", error);
     }
 
     Async prepare() {
@@ -1484,17 +1479,7 @@ protected:
             return state;
         }
 
-        if (error.category() == jinx::usb::category_usb()) {
-            if (static_cast<libusb_error>(error.value()) == LIBUSB_ERROR_NO_DEVICE) {
-                return async_return();
-            }
-        } else if (error.category() == jinx::usb::category_transfer()) {
-            if (static_cast<libusb_transfer_status>(error.value()) == LIBUSB_TRANSFER_NO_DEVICE) {
-                return async_return();
-            }
-        }
-
-        return state;
+        fatal_restart("USB output error", error);
     }
 
     Async read_bio_stream() {
@@ -1519,6 +1504,134 @@ protected:
     }
 };
 
+// Retry opening the sensor if the initial open fails transiently.
+class RetryTask : public AsyncRoutine {
+    fingerpp::Manager* _manager{};
+    fingerpp::USBDeviceInfo* _info{};
+    async::Sleep _sleep{};
+    int _attempts_left{0};
+
+public:
+    RetryTask& operator ()(
+        fingerpp::Manager* manager,
+        fingerpp::USBDeviceInfo* info,
+        std::chrono::milliseconds delay,
+        int attempts)
+    {
+        _manager = manager;
+        _info = info;
+        _attempts_left = attempts;
+        _sleep(delay);
+        async_start(&RetryTask::wait);
+        return *this;
+    }
+
+protected:
+    Async handle_error(const error::Error&) override {
+        return async_return();
+    }
+
+    static libusb_device* find_device(fingerpp::Manager* manager, uint16_t vendor, uint16_t product) {
+        libusb_device** list = nullptr;
+        auto count = libusb_get_device_list(static_cast<libusb_context*>(manager->get_usb()), &list);
+        if (count < 0 or list == nullptr) {
+            return nullptr;
+        }
+
+        libusb_device* found = nullptr;
+        for (ssize_t index = 0; index < count; ++index) {
+            libusb_device_descriptor desc{};
+            if (libusb_get_device_descriptor(list[index], &desc) == 0
+                and desc.idVendor == vendor
+                and desc.idProduct == product)
+            {
+                found = libusb_ref_device(list[index]);
+                break;
+            }
+        }
+        libusb_free_device_list(list, 1);
+        return found;
+    }
+
+    Async wait() {
+        return *this / _sleep / &RetryTask::retry;
+    }
+
+    Async retry() {
+        if (_info == nullptr or _info->_attached) {
+            return async_return();
+        }
+
+        auto* device = find_device(_manager, _info->_vendor, _info->_product);
+        if (device == nullptr) {
+            --_attempts_left;
+            syslog(LOG_AUTH | LOG_WARNING, "sensor reopen failed: device not found, attempts left: %d",
+                   _attempts_left);
+            if (_attempts_left > 0) {
+                _sleep(std::chrono::milliseconds(3000));
+                return *this / _sleep / &RetryTask::retry;
+            }
+            return async_return();
+        }
+
+        USBDeviceHandle handle{};
+        int ret = libusb_open(device, handle.address());
+        libusb_unref_device(device);
+        if (ret == 0 and handle != nullptr) {
+            syslog(LOG_AUTH | LOG_INFO, "retrying sensor initialization");
+            start(_manager, _info, std::move(handle));
+            return async_return();
+        }
+
+        --_attempts_left;
+        syslog(LOG_AUTH | LOG_WARNING, "sensor reopen failed: %s, attempts left: %d",
+               libusb_error_name(ret), _attempts_left);
+        if (_attempts_left > 0) {
+            _sleep(std::chrono::milliseconds(3000));
+            return *this / _sleep / &RetryTask::retry;
+        }
+        return async_return();
+    }
+};
+
+// Exit if the TLS session/device does not become ready in time so systemd
+// restarts the daemon instead of leaving it alive without a device.
+class StartupWatchdog : public AsyncRoutine {
+    Queue<std::queue<FPCEvent>>* _event_queue{};
+    const bool* _ready{};
+    async::Sleep _sleep{};
+
+public:
+    StartupWatchdog& operator ()(
+        Queue<std::queue<FPCEvent>>* event_queue,
+        const bool* ready,
+        std::chrono::milliseconds timeout)
+    {
+        _event_queue = event_queue;
+        _ready = ready;
+        _sleep(timeout);
+        async_start(&StartupWatchdog::wait);
+        return *this;
+    }
+
+protected:
+    Async handle_error(const error::Error&) override {
+        return async_return();
+    }
+
+    Async wait() {
+        return *this / _sleep / &StartupWatchdog::check;
+    }
+
+    Async check() {
+        if (_ready != nullptr and not *_ready) {
+            syslog(LOG_AUTH | LOG_ERR, "sensor startup timeout, exiting for clean restart");
+            _exit(1);
+        }
+        return async_return();
+    }
+};
+
 class WorkerControl : public AsyncRoutine 
 {
     fingerpp::Manager* _manager{};
@@ -1534,6 +1647,7 @@ class WorkerControl : public AsyncRoutine
     unsigned char _control_buffer[LIBUSB_CONTROL_SETUP_SIZE + 1000];
     std::vector<TaskPtr> _tasks{};
     bool _ready{};
+    bool _interface_claimed{};
     TaskPtr _device_task{};
     FingerprintStorage _storage{};
     std::string device_unique_id{};
@@ -1553,6 +1667,7 @@ public:
         _device_info = info;
         _handle = std::move(handle);
         _ready = false;
+        _interface_claimed = false;
         _device_info->_attached = true;
         async_start(&WorkerControl::init);
         return *this;
@@ -1561,27 +1676,30 @@ public:
 protected:
     static bool find_endpoint(libusb_device* dev, libusb_interface_descriptor* interface, libusb_endpoint_descriptor* endpoint) 
     {
-        struct libusb_config_descriptor* config_desc;
+        struct libusb_config_descriptor* config_desc{};
         int ret = libusb_get_active_config_descriptor(dev, &config_desc);
-        if (ret < 0) {
+        if (ret < 0 or config_desc == nullptr) {
             return false;
         }
 
-        for (int intf_idx = 0 ; intf_idx < config_desc->bNumInterfaces; ++intf_idx) {
+        bool found = false;
+        for (int intf_idx = 0 ; intf_idx < config_desc->bNumInterfaces and not found; ++intf_idx) {
             const struct libusb_interface* iface = &config_desc->interface[intf_idx];
-            for (int intf_desc_idx = 0 ; intf_desc_idx < iface->num_altsetting; ++intf_desc_idx) {
+            for (int intf_desc_idx = 0 ; intf_desc_idx < iface->num_altsetting and not found; ++intf_desc_idx) {
                 const struct libusb_interface_descriptor* iface_desc = &iface->altsetting[intf_desc_idx];
                 for (int endp_idx = 0 ; endp_idx < iface_desc->bNumEndpoints; ++endp_idx) {
                     const struct libusb_endpoint_descriptor* endp_desc = &iface_desc->endpoint[endp_idx];
                     if (endp_desc->bEndpointAddress == 0x82) {
                         *interface = *iface_desc;
                         *endpoint = *endp_desc;
-                        return true;
+                        found = true;
+                        break;
                     }
                 }
             }
         }
-        return false;
+        libusb_free_config_descriptor(config_desc);
+        return found;
     }
 
     void async_finalize() noexcept override {
@@ -1590,7 +1708,9 @@ protected:
         _event_queue.reset();
         _image_queue.reset();
 
-        _device_info->_attached = false;
+        if (_device_info != nullptr) {
+            _device_info->_attached = false;
+        }
 
         if (_device_task != nullptr) {
             async_cancel(_device_task) >> JINX_IGNORE_RESULT;
@@ -1605,25 +1725,14 @@ protected:
         std::fill(_tls_key.begin(), _tls_key.end(), 0);
         _tls_key.clear();
 
-        if (_handle != nullptr and _interface.bLength != 0) {
+        if (_handle != nullptr and _interface_claimed) {
             libusb_release_interface(_handle, _interface.bInterfaceNumber);
+            _interface_claimed = false;
         }
         _handle.reset();
         _pipe.reset();
 
         AsyncRoutine::async_finalize();
-    }
-
-    void restart() {
-        USBDeviceHandle handle{};
-        
-        auto* device = libusb_get_device(_handle);
-        assert(device != nullptr);
-
-        auto ret = libusb_open(device, handle.address());
-        if (ret == 0) {
-            fpc9201::start(_manager, _device_info, std::move(handle));
-        }
     }
 
     Async handle_error(const error::Error& error) override {
@@ -1632,33 +1741,33 @@ protected:
             return state;
         }
 
-        if (error.category() == category_awaitable()) {
-            if (static_cast<ErrorAwaitable>(error.value()) == ErrorAwaitable::Cancelled) {
-                restart();
-                return async_return();
-            }
-        } else if (error.category() == category_transfer()) {
-            if (static_cast<libusb_transfer_status>(error.value()) == LIBUSB_TRANSFER_STALL) {
-                libusb_clear_halt(_handle, _endpoint.bEndpointAddress);
-            }
+        if (error.category() == category_transfer()
+            and static_cast<libusb_transfer_status>(error.value()) == LIBUSB_TRANSFER_STALL
+            and _handle != nullptr)
+        {
+            libusb_clear_halt(_handle, _endpoint.bEndpointAddress);
         }
 
-        return state;
+        fatal_restart("device worker error", error);
     }
 
     Async init() {
         auto ret = find_endpoint(libusb_get_device(_handle), &_interface, &_endpoint);
         if (not ret) {
+            syslog(LOG_AUTH | LOG_ERR, "sensor endpoint not found");
             jinx_log_error() << "endpoint not found\n";
             return async_throw(make_error(LIBUSB_ERROR_NOT_FOUND));
         }
 
         int claim_ret = libusb_claim_interface(_handle, _interface.bInterfaceNumber);
         if (claim_ret != 0) {
+            syslog(LOG_AUTH | LOG_ERR, "unable to claim USB interface: %s",
+                   libusb_error_name(claim_ret));
             jinx_log_error() << "unable to claim USB interface: "
                              << libusb_error_name(static_cast<libusb_error>(claim_ret)) << std::endl;
             return async_throw(make_error(static_cast<libusb_error>(claim_ret)));
         }
+        _interface_claimed = true;
 
         // TODO cmd_get_unique_id
         device_unique_id = "fpc9201";
@@ -1684,10 +1793,18 @@ protected:
         libusb_device_handle* handle = _handle.get();
         unsigned char* data = &_control_buffer[LIBUSB_CONTROL_SETUP_SIZE];
 
+        if (_control_transfer.get_result() < 3) {
+            syslog(LOG_AUTH | LOG_ERR, "short sensor state response: %d",
+                   _control_transfer.get_result());
+            return async_throw(make_error(ErrorAwaitable::InternalError));
+        }
+
         // 21.26.2.x
         if (data[0] != 21 || data[1] != 26 || data[2] != 2) {
+            syslog(LOG_AUTH | LOG_ERR, "firmware version mismatch: %u.%u.%u",
+                   data[0], data[1], data[2]);
             jinx_log_error() << "firmware version mismatch\n";
-            return async_return();
+            return async_throw(make_error(ErrorAwaitable::InternalError));
         }
 
         // init
@@ -1715,6 +1832,10 @@ protected:
                 
         _tasks.emplace_back(
             task_new<USBInput>(_handle, _endpoint, _pipe, &_event_queue)
+        );
+
+        _tasks.emplace_back(
+            task_new<StartupWatchdog>(&_event_queue, &_ready, std::chrono::milliseconds(20000))
         );
         
         return get_event();
@@ -1758,7 +1879,8 @@ protected:
                 }
                     break;
                 case ev_tls:
-                    abort();
+                    syslog(LOG_AUTH | LOG_ERR, "unexpected TLS data event in control handler");
+                    return async_throw(make_error(ErrorAwaitable::InternalError));
                 case ev_finger_down:
                     if (_ready) {
                         return *this / _put_image(&_image_queue, FPCEvent{FPCEvent::FPP_FingerDown, {}, {}}) / &WorkerControl::delay_get_image;
@@ -1802,12 +1924,14 @@ protected:
                     jinx_log_warning() << "tls event ev_refresh_sensor" << std::endl;
                     break;
                 default:
-                    jinx_log_error() << "unknown event code";
-                    abort();
+                    syslog(LOG_AUTH | LOG_WARNING, "unknown sensor event code: %u", event._ev.code);
+                    jinx_log_error() << "unknown event code\n";
+                    break;
             }
 
         } else if (event._type == FPCEvent::TLS_Ready) {
             _ready = true;
+            syslog(LOG_AUTH | LOG_INFO, "sensor initialized, registering device");
 
             // initialize storage
             std::filesystem::path storage_path{GET_OPTION(std::string, "data-path")};
@@ -1843,19 +1967,31 @@ protected:
     Async parse_tls_key() {
         auto data_length = _control_transfer.get_result();
         unsigned char* data = &_control_buffer[LIBUSB_CONTROL_SETUP_SIZE];
+        if (data_length < static_cast<int>(sizeof(struct fpc_tls_key))) {
+            syslog(LOG_AUTH | LOG_ERR, "short TLS key packet: %d", data_length);
+            return async_throw(make_error(ErrorAwaitable::InternalError));
+        }
         auto* hdr = reinterpret_cast<struct fpc_tls_key*>(data);
+        auto fits = [data_length](unsigned int offset, unsigned int len) {
+            return static_cast<size_t>(offset) <= static_cast<size_t>(data_length)
+                and static_cast<size_t>(len) <= static_cast<size_t>(data_length) - static_cast<size_t>(offset);
+        };
         if (hdr->magic != 0x0dec0ded
-            || (hdr->aad_offset + hdr->aad_len) > data_length
-            || (hdr->key_offset + hdr->key_len) > data_length
-            || (hdr->sig_offset + hdr->sig_len) > data_length) 
+            or hdr->aad_len < 13
+            or not fits(hdr->aad_offset, hdr->aad_len)
+            or not fits(hdr->key_offset, hdr->key_len)
+            or not fits(hdr->sig_offset, hdr->sig_len)
+            or hdr->key_len == 0)
         {
+            syslog(LOG_AUTH | LOG_ERR, "invalid TLS key packet");
             fprintf(stderr, "invalid tls key packet\n");
-            abort();
+            return async_throw(make_error(ErrorAwaitable::InternalError));
         }
 
         if (memcmp("FPC TLS Keys", hdr->data + hdr->aad_offset, 13) != 0) {
+            syslog(LOG_AUTH | LOG_ERR, "bad TLS key AAD");
             fprintf(stderr, "bad aad failed\n");
-            abort();
+            return async_throw(make_error(ErrorAwaitable::InternalError));
         }
 
         if (not crypto::verify_tls_key(
@@ -1866,47 +2002,56 @@ protected:
             hdr->data + hdr->sig_offset, 
             hdr->sig_len))
         {
+            syslog(LOG_AUTH | LOG_ERR, "bad TLS key signature");
             fprintf(stderr, "bad aad failed\n");
-            abort();
+            return async_throw(make_error(ErrorAwaitable::InternalError));
         }
         unsigned char sealing_key[SHA256_DIGEST_LENGTH];
         crypto::sha256("FPC_SEALING_KEY", 16, sealing_key);
 
-        std::vector<unsigned char> tls_key{};
-        tls_key.reserve(64);
-
+        std::vector<unsigned char> tls_key;
         EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
-        EVP_CipherInit(ctx, EVP_aes_256_cbc(), sealing_key, nullptr, 0);
-        const size_t block_size = EVP_CIPHER_CTX_block_size(ctx);
-
-        int out_len = 0;
-        size_t decrypted = 0;
-        while(decrypted < hdr->key_len) {
-            out_len = 0;
-            unsigned char* output = tls_key.data() + decrypted;
-            tls_key.resize(tls_key.size() + block_size);
-
-            EVP_CipherUpdate(
-                ctx, 
-                output, 
-                &out_len, 
-                hdr->data + hdr->key_offset + decrypted, 
-                hdr->key_len - decrypted);
-            decrypted += out_len;
-            if (out_len < block_size) {
-                tls_key.resize(tls_key.size() - (block_size - out_len));
-            }
+        if (ctx == nullptr) {
+            syslog(LOG_AUTH | LOG_ERR, "unable to allocate OpenSSL cipher context");
+            return async_throw(make_error(ErrorAwaitable::InternalError));
         }
 
-        out_len = 0;
-        unsigned char* output = tls_key.data() + decrypted;
-        tls_key.resize(tls_key.size() + block_size);
-        EVP_CipherFinal(ctx, output, &out_len);
+        if (hdr->key_len % AES_BLOCK_SIZE != 0) {
+            EVP_CIPHER_CTX_free(ctx);
+            syslog(LOG_AUTH | LOG_ERR, "invalid TLS key length: %u", hdr->key_len);
+            return async_throw(make_error(ErrorAwaitable::InternalError));
+        }
+
+        int ok = EVP_DecryptInit_ex(ctx, EVP_aes_256_cbc(), nullptr, sealing_key, nullptr);
+        if (ok == 1) {
+            // The sensor sends the raw key encrypted in CBC mode without
+            // PKCS#7 padding. Matching the original decoder is important.
+            EVP_CIPHER_CTX_set_padding(ctx, 0);
+        }
+        tls_key.resize(static_cast<size_t>(hdr->key_len) + EVP_MAX_BLOCK_LENGTH);
+        int out_len = 0;
+        if (ok == 1) {
+            ok = EVP_DecryptUpdate(
+                ctx,
+                tls_key.data(),
+                &out_len,
+                hdr->data + hdr->key_offset,
+                static_cast<int>(hdr->key_len));
+        }
+        int final_len = 0;
+        if (ok == 1) {
+            ok = EVP_DecryptFinal_ex(
+                ctx,
+                tls_key.data() + out_len,
+                &final_len);
+        }
         EVP_CIPHER_CTX_free(ctx);
 
-        if (out_len < block_size) {
-            tls_key.resize(tls_key.size() - (block_size - out_len));
+        if (ok != 1 or out_len + final_len == 0) {
+            syslog(LOG_AUTH | LOG_ERR, "unable to decrypt TLS key packet");
+            return async_throw(make_error(ErrorAwaitable::InternalError));
         }
+        tls_key.resize(static_cast<size_t>(out_len + final_len));
 
         _tls_key = std::move(tls_key);
         _pipe->set_tls_key(_tls_key);
@@ -2007,12 +2152,20 @@ static void start(fingerpp::Manager* manager, fingerpp::USBDeviceInfo* info, USB
 
 static void device_attached(fingerpp::Manager* manager, fingerpp::USBDeviceInfo* info, libusb_device* device, libusb_device_descriptor* desc, bool connected)
 {
-    if (connected) {
+    if (connected and not info->_attached) {
         USBDeviceHandle handle{};
-        libusb_open(device, handle.address());
-        if (handle == nullptr) {
-            std::cerr << "Unable open device " << std::hex << info->_vendor << ":" << info->_product;
-            abort();
+        int ret = libusb_open(device, handle.address());
+        if (ret != 0 or handle == nullptr) {
+            syslog(LOG_AUTH | LOG_ERR, "unable to open sensor %04x:%04x: %s, retrying",
+                   info->_vendor, info->_product, libusb_error_name(ret));
+            std::cerr << "Unable open device " << std::hex << info->_vendor << ":" << info->_product
+                      << ": " << libusb_error_name(ret) << std::endl;
+            manager->get_loop().task_new<RetryTask>(
+                manager,
+                info,
+                std::chrono::milliseconds(2000),
+                5);
+            return;
         }
         start(manager, info, std::move(handle));
     }

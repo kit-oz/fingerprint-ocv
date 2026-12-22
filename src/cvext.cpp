@@ -46,9 +46,15 @@ struct FeatureAttempt {
 // First try the conservative SIFT settings, then fall back to a denser
 // feature set for low-resolution / low-contrast frames.  The geometric
 // validation and MSSIM checks below still reject bad transforms.
-constexpr FeatureAttempt kFeatureAttempts[] {
+constexpr FeatureAttempt kMergeAttempts[] {
     {0.04, 0.75, false},
     {0.02, 0.85, true},
+};
+
+constexpr FeatureAttempt kMatchAttempts[] {
+    {0.04, 0.75, false},
+    {0.02, 0.85, true},
+    {0.02, 0.95, true},
 };
 
 cv::Mat mask_to_8u(const cv::Mat& mask)
@@ -469,10 +475,16 @@ bool match(
     bool filter,
     MatchStats* stats)
 {
-    MatchStats best{};
+    MatchStats result{};
     bool have_best = false;
 
-    for (const auto& attempt : kFeatureAttempts) {
+    for (const auto& attempt : kMatchAttempts) {
+        if (result.attempt_count >= static_cast<int>(result.attempts.size())) {
+            break;
+        }
+        AttemptStats attempt_stats{};
+        int attempt_index = result.attempt_count++;
+
         cv::Mat matrix{};
         TransformStats transform_stats{};
 
@@ -487,23 +499,29 @@ bool match(
                 matrix,
                 transform_stats))
         {
+            attempt_stats.transform = transform_stats;
+            attempt_stats.failure = transform_stats.failure != nullptr ? transform_stats.failure : "no transform";
+            result.attempts[attempt_index] = attempt_stats;
+
             if (not have_best) {
-                best = MatchStats{};
-                best.transform = transform_stats;
-                best.failure = transform_stats.failure != nullptr ? transform_stats.failure : "no transform";
+                result.transform = transform_stats;
+                result.failure = attempt_stats.failure;
                 have_best = true;
             }
             continue;
         }
 
-        MatchStats current{};
-        current.transform = transform_stats;
+        attempt_stats.transform = transform_stats;
 
         cv::Mat fp_mask8 = mask_to_8u(fp_mask);
         if (fp_mask8.empty() or fp_mask8.size() != fingerprint.size()) {
-            current.failure = "invalid mask";
-            if (not have_best or current.score > best.score) {
-                best = current;
+            attempt_stats.failure = "invalid mask";
+            result.attempts[attempt_index] = attempt_stats;
+            if (not have_best or attempt_stats.score > result.score) {
+                result.transform = attempt_stats.transform;
+                result.score = attempt_stats.score;
+                result.overlap_ratio = attempt_stats.overlap_ratio;
+                result.failure = attempt_stats.failure;
                 have_best = true;
             }
             continue;
@@ -520,9 +538,13 @@ bool match(
         cv::compare(transformed_mask, 0.5F, partial_mask8, cv::CMP_GT);
         int partial_area = cv::countNonZero(partial_mask8);
         if (partial_area == 0) {
-            current.failure = "empty overlap";
-            if (not have_best or current.score > best.score) {
-                best = current;
+            attempt_stats.failure = "empty overlap";
+            result.attempts[attempt_index] = attempt_stats;
+            if (not have_best or attempt_stats.score > result.score) {
+                result.transform = attempt_stats.transform;
+                result.score = attempt_stats.score;
+                result.overlap_ratio = attempt_stats.overlap_ratio;
+                result.failure = attempt_stats.failure;
                 have_best = true;
             }
             continue;
@@ -531,12 +553,16 @@ bool match(
         cv::Mat valid_mask{};
         cv::bitwise_and(fp_mask8, partial_mask8, valid_mask);
         int overlap_area = cv::countNonZero(valid_mask);
-        current.overlap_ratio = static_cast<double>(overlap_area) / static_cast<double>(partial_area);
+        attempt_stats.overlap_ratio = static_cast<double>(overlap_area) / static_cast<double>(partial_area);
 
-        if (overlap_area == 0 or current.overlap_ratio < kMinMatchOverlapRatio) {
-            current.failure = "too little overlap";
-            if (not have_best or current.score > best.score) {
-                best = current;
+        if (overlap_area == 0 or attempt_stats.overlap_ratio < kMinMatchOverlapRatio) {
+            attempt_stats.failure = "too little overlap";
+            result.attempts[attempt_index] = attempt_stats;
+            if (not have_best or attempt_stats.score > result.score) {
+                result.transform = attempt_stats.transform;
+                result.score = attempt_stats.score;
+                result.overlap_ratio = attempt_stats.overlap_ratio;
+                result.failure = attempt_stats.failure;
                 have_best = true;
             }
             continue;
@@ -557,25 +583,35 @@ bool match(
             score = MSSIM(fpr, dst_img, valid_mask);
         }
 
-        current.score = score[0];
+        attempt_stats.score = score[0];
 
-        if (current.score >= min_score) {
-            current.failure = nullptr;
+        if (attempt_stats.score >= min_score) {
+            attempt_stats.failure = nullptr;
+            result.attempts[attempt_index] = attempt_stats;
+            result.transform = attempt_stats.transform;
+            result.score = attempt_stats.score;
+            result.overlap_ratio = attempt_stats.overlap_ratio;
+            result.failure = nullptr;
             if (stats != nullptr) {
-                *stats = current;
+                *stats = result;
             }
             return true;
         }
 
-        current.failure = "low score";
-        if (not have_best or current.score > best.score) {
-            best = current;
+        attempt_stats.failure = "low score";
+        result.attempts[attempt_index] = attempt_stats;
+
+        if (not have_best or attempt_stats.score > result.score) {
+            result.transform = attempt_stats.transform;
+            result.score = attempt_stats.score;
+            result.overlap_ratio = attempt_stats.overlap_ratio;
+            result.failure = attempt_stats.failure;
             have_best = true;
         }
     }
 
     if (stats != nullptr) {
-        *stats = best;
+        *stats = result;
     }
     return false;
 }
@@ -611,7 +647,7 @@ bool merge(
     const cv::Point offset{img2.cols, img2.rows};
     const cv::Point2f offset_f{static_cast<float>(offset.x), static_cast<float>(offset.y)};
 
-    for (const auto& attempt : kFeatureAttempts) {
+    for (const auto& attempt : kMergeAttempts) {
         cv::Mat matrix{};
         TransformStats transform_stats{};
 

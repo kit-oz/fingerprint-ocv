@@ -17,6 +17,8 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #ifndef __cvext_hpp__
 #define __cvext_hpp__
 
+#include <array>
+
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -51,11 +53,20 @@ struct MergeStats {
     const char* failure{nullptr};
 };
 
+struct AttemptStats {
+    TransformStats transform{};
+    double score{0.0};
+    double overlap_ratio{0.0};
+    const char* failure{nullptr};
+};
+
 struct MatchStats {
     TransformStats transform{};
     double score{0.0};
     double overlap_ratio{0.0};
     const char* failure{nullptr};
+    std::array<AttemptStats, 3> attempts{};
+    int attempt_count{0};
 };
 
 bool merge(const cv::Mat& img1, const cv::Mat& mask1, const cv::Mat& img2, cv::Mat& output, cv::Mat& output_mask, MergeStats* stats = nullptr);

@@ -288,8 +288,6 @@ protected:
 #endif
             if (_verify) {
                 bool ret = false;
-                cvext::MatchStats best{};
-                double best_score = -1.0;
                 _storage->foreach(_fingerprint._user, [&](auto& fingerprint){
                     if (not Fingerprint::is_any(_fingerprint._name) and _fingerprint._name != fingerprint._name) {
                         return false;
@@ -300,21 +298,29 @@ protected:
                         GET_OPTION(float, "min-score"),
                         GET_OPTION(bool, "filter-before-ssim"),
                         &stats);
-                    if (stats.score >= best_score) {
-                        best = stats;
-                        best_score = stats.score;
+
+                    std::string details{};
+                    for (int idx = 0; idx < stats.attempt_count; ++idx) {
+                        const auto& attempt = stats.attempts[idx];
+                        char part[192]{};
+                        std::snprintf(part, sizeof(part),
+                            " a%d[fb=%d good=%d inl=%d ov=%.2f sc=%.3f %s]",
+                            idx,
+                            attempt.transform.fallback ? 1 : 0,
+                            attempt.transform.good_matches,
+                            attempt.transform.inliers,
+                            attempt.overlap_ratio,
+                            attempt.score,
+                            attempt.failure != nullptr ? attempt.failure : "ok");
+                        details += part;
                     }
+                    syslog(LOG_AUTH | LOG_INFO,
+                           "verify %s: match=%d%s",
+                           fingerprint._name.c_str(),
+                           ret ? 1 : 0,
+                           details.c_str());
                     return ret; // return 'true' to break loop
                 });
-
-                syslog(LOG_AUTH | LOG_INFO,
-                       "verify: match=%d score=%.3f good=%d inliers=%d fallback=%d failure=%s",
-                       ret ? 1 : 0,
-                       best.score,
-                       best.transform.good_matches,
-                       best.transform.inliers,
-                       best.transform.fallback ? 1 : 0,
-                       best.failure != nullptr ? best.failure : "-");
 
                 std::cout << "verify " << ret << std::endl;
 

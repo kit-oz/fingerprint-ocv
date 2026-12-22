@@ -299,27 +299,16 @@ protected:
                         GET_OPTION(bool, "filter-before-ssim"),
                         &stats);
 
-                    std::string details{};
-                    for (int idx = 0; idx < stats.attempt_count; ++idx) {
-                        const auto& attempt = stats.attempts[idx];
-                        char part[192]{};
-                        std::snprintf(part, sizeof(part),
-                            " a%d[fb=%d model=%s good=%d inl=%d ov=%.2f sc=%.3f %s]",
-                            idx,
-                            attempt.transform.fallback ? 1 : 0,
-                            attempt.transform.model != nullptr ? attempt.transform.model : "-",
-                            attempt.transform.good_matches,
-                            attempt.transform.inliers,
-                            attempt.overlap_ratio,
-                            attempt.score,
-                            attempt.failure != nullptr ? attempt.failure : "ok");
-                        details += part;
-                    }
                     syslog(LOG_AUTH | LOG_INFO,
-                           "verify %s: match=%d%s",
+                           "verify %s: match=%d model=%s good=%d inl=%d ov=%.2f sc=%.3f %s",
                            fingerprint._name.c_str(),
                            ret ? 1 : 0,
-                           details.c_str());
+                           stats.transform.model != nullptr ? stats.transform.model : "-",
+                           stats.transform.good_matches,
+                           stats.transform.inliers,
+                           stats.overlap_ratio,
+                           stats.score,
+                           stats.failure != nullptr ? stats.failure : "ok");
                     return ret; // return 'true' to break loop
                 });
 
@@ -337,29 +326,25 @@ protected:
 
             if (not ret) {
                 syslog(LOG_AUTH | LOG_INFO,
-                       "enroll merge rejected: %s (kp=%d/%d good=%d inliers=%d fallback=%d overlap=%.2f score=%.3f new=%.2f)",
+                       "enroll merge rejected: %s (model=%s good=%d inl=%d overlap=%.2f score=%.3f)",
                        merge_stats.failure != nullptr ? merge_stats.failure : "unknown",
-                       merge_stats.transform.keypoints1,
-                       merge_stats.transform.keypoints2,
+                       merge_stats.transform.model != nullptr ? merge_stats.transform.model : "-",
                        merge_stats.transform.good_matches,
                        merge_stats.transform.inliers,
-                       merge_stats.transform.fallback ? 1 : 0,
                        merge_stats.overlap_ratio,
-                       merge_stats.overlap_score,
-                       merge_stats.new_area_ratio);
+                       merge_stats.overlap_score);
                 return send_signal("enroll-remove-and-retry", FALSE);
             }
             
             auto num_pixels = _fingerprint.total();
             syslog(LOG_AUTH | LOG_INFO,
-                   "enroll merge accepted: area=%zu good=%d inliers=%d fallback=%d overlap=%.2f score=%.3f new=%.2f",
+                   "enroll merge accepted: area=%zu model=%s good=%d inl=%d overlap=%.2f score=%.3f",
                    num_pixels,
+                   merge_stats.transform.model != nullptr ? merge_stats.transform.model : "-",
                    merge_stats.transform.good_matches,
                    merge_stats.transform.inliers,
-                   merge_stats.transform.fallback ? 1 : 0,
                    merge_stats.overlap_ratio,
-                   merge_stats.overlap_score,
-                   merge_stats.new_area_ratio);
+                   merge_stats.overlap_score);
 
             auto min_area = GET_OPTION(size_t, "min-area");
 

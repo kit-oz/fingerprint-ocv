@@ -104,6 +104,28 @@ static void start(fingerpp::Manager* manager, fingerpp::USBDeviceInfo* info, USB
     _exit(1);
 }
 
+// The sensor firmware can end up in a state where the USB/TLS session is
+// alive but it no longer reports finger events (especially after suspend).
+// Reset the USB device before every initialization so the daemon always
+// starts from a clean hardware state. Returns false if the device was
+// re-enumerated and the caller needs to reopen it.
+static bool reset_sensor_device(libusb_device_handle* handle, const char* context)
+{
+    int ret = libusb_reset_device(handle);
+    if (ret == 0) {
+        syslog(LOG_AUTH | LOG_INFO, "%s: sensor USB reset ok", context);
+        return true;
+    }
+    if (ret == LIBUSB_ERROR_NOT_FOUND or ret == LIBUSB_ERROR_NO_DEVICE) {
+        syslog(LOG_AUTH | LOG_WARNING, "%s: sensor disappeared during reset: %s",
+               context, libusb_error_name(ret));
+        return false;
+    }
+    syslog(LOG_AUTH | LOG_WARNING, "%s: sensor USB reset failed: %s, continuing",
+           context, libusb_error_name(ret));
+    return true;
+}
+
 static
 cv::Mat load_data_and_proc(const std::vector<unsigned char>& pixels)
 {
@@ -958,7 +980,7 @@ protected:
         }
 
         if (_enroll_verify_task != nullptr) {
-            _enroll_verify_task->resume({}) >> JINX_IGNORE_RESULT;
+            async_cancel(_enroll_verify_task) >> JINX_IGNORE_RESULT;
             _enroll_verify_task.reset();
         }
 
@@ -971,7 +993,15 @@ protected:
         AsyncDBusMessage reply{
             dbus_message_new_method_return(msg)
         };
-        return *this / _send_message(_connection, reply) / &WorkerDevice::run;
+        return *this
+            / _send_message(_connection, reply)
+            / &WorkerDevice::stop_sensor_after_release;
+    }
+
+    Async stop_sensor_after_release() {
+        return *this
+            / _put_image(_event_queue, FPCEvent{FPCEvent::FPP_StopSensor, {}, {}})
+            / &WorkerDevice::run;
     }
 
     Async enroll_verify_start() {
@@ -1048,9 +1078,14 @@ protected:
     }
 
     Async send_enroll_stop() {
-        _enroll_verify_task.reset();
+        if (_enroll_verify_task != nullptr) {
+            async_cancel(_enroll_verify_task) >> JINX_IGNORE_RESULT;
+            _enroll_verify_task.reset();
+        }
         _verify_finished.reset();
-        return *this / _put_image(_image_queue, FPCEvent{FPCEvent::FPP_EnrollVerifyStop, {}, {}}) / &WorkerDevice::run;
+        // There may be no active WorkerEnrollVerify anymore to translate
+        // FPP_EnrollVerifyStop into FPP_StopSensor, so stop the sensor directly.
+        return *this / _put_image(_event_queue, FPCEvent{FPCEvent::FPP_StopSensor, {}, {}}) / &WorkerDevice::run;
     }
 
     // TODO signal PropertiesChanged
@@ -1611,6 +1646,15 @@ protected:
         int ret = libusb_open(device, handle.address());
         libusb_unref_device(device);
         if (ret == 0 and handle != nullptr) {
+            if (not reset_sensor_device(handle.get(), "reopen")) {
+                handle.reset();
+                --_attempts_left;
+                if (_attempts_left > 0) {
+                    _sleep(std::chrono::milliseconds(3000));
+                    return *this / _sleep / &RetryTask::retry;
+                }
+                return async_return();
+            }
             syslog(LOG_AUTH | LOG_INFO, "retrying sensor initialization");
             start(_manager, _info, std::move(handle));
             return async_return();
@@ -1916,14 +1960,17 @@ protected:
                     return async_throw(make_error(ErrorAwaitable::InternalError));
                 case ev_finger_down:
                     if (_ready) {
+                        syslog(LOG_AUTH | LOG_INFO, "sensor event: finger down");
                         return *this / _put_image(&_image_queue, FPCEvent{FPCEvent::FPP_FingerDown, {}, {}}) / &WorkerControl::delay_get_image;
                     }
                     break;
                 case ev_finger_up:
+                    syslog(LOG_AUTH | LOG_INFO, "sensor event: finger up");
                     jinx_log_warning() << "tls event ev_finger_up" << std::endl;
                     break;
                 case ev_image:
                 {
+                    syslog(LOG_AUTH | LOG_INFO, "sensor event: image");
                     // static int n = 0;
                     // sleep(1);
                     // std::ostringstream oss;
@@ -2118,7 +2165,12 @@ protected:
         data[3] = 0x17;
         return *this 
             / _control_transfer(_handle, _control_buffer, std::chrono::seconds(10)) 
-            / &WorkerControl::get_event;
+            / &WorkerControl::sensor_armed;
+    }
+
+    Async sensor_armed() {
+        syslog(LOG_AUTH | LOG_INFO, "sensor armed");
+        return get_event();
     }
 
     Async stop_sensor() {
@@ -2148,7 +2200,7 @@ protected:
         
         return *this 
             / _control_transfer(_handle, _control_buffer, std::chrono::seconds(10)) 
-            / &WorkerControl::start_sensor;
+            / &WorkerControl::get_event;
     }
     
     Async get_kpi() {
@@ -2197,6 +2249,15 @@ static void device_attached(fingerpp::Manager* manager, fingerpp::USBDeviceInfo*
                 manager,
                 info,
                 std::chrono::milliseconds(2000),
+                5);
+            return;
+        }
+        if (not reset_sensor_device(handle.get(), "open")) {
+            handle.reset();
+            manager->get_loop().task_new<RetryTask>(
+                manager,
+                info,
+                std::chrono::milliseconds(1000),
                 5);
             return;
         }

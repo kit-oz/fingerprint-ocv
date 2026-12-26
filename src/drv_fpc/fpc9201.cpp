@@ -104,28 +104,6 @@ static void start(fingerpp::Manager* manager, fingerpp::USBDeviceInfo* info, USB
     _exit(1);
 }
 
-// The sensor firmware can end up in a state where the USB/TLS session is
-// alive but it no longer reports finger events (especially after suspend).
-// Reset the USB device before every initialization so the daemon always
-// starts from a clean hardware state. Returns false if the device was
-// re-enumerated and the caller needs to reopen it.
-static bool reset_sensor_device(libusb_device_handle* handle, const char* context)
-{
-    int ret = libusb_reset_device(handle);
-    if (ret == 0) {
-        syslog(LOG_AUTH | LOG_INFO, "%s: sensor USB reset ok", context);
-        return true;
-    }
-    if (ret == LIBUSB_ERROR_NOT_FOUND or ret == LIBUSB_ERROR_NO_DEVICE) {
-        syslog(LOG_AUTH | LOG_WARNING, "%s: sensor disappeared during reset: %s",
-               context, libusb_error_name(ret));
-        return false;
-    }
-    syslog(LOG_AUTH | LOG_WARNING, "%s: sensor USB reset failed: %s, continuing",
-           context, libusb_error_name(ret));
-    return true;
-}
-
 static
 cv::Mat load_data_and_proc(const std::vector<unsigned char>& pixels)
 {
@@ -1646,15 +1624,6 @@ protected:
         int ret = libusb_open(device, handle.address());
         libusb_unref_device(device);
         if (ret == 0 and handle != nullptr) {
-            if (not reset_sensor_device(handle.get(), "reopen")) {
-                handle.reset();
-                --_attempts_left;
-                if (_attempts_left > 0) {
-                    _sleep(std::chrono::milliseconds(3000));
-                    return *this / _sleep / &RetryTask::retry;
-                }
-                return async_return();
-            }
             syslog(LOG_AUTH | LOG_INFO, "retrying sensor initialization");
             start(_manager, _info, std::move(handle));
             return async_return();
@@ -2249,15 +2218,6 @@ static void device_attached(fingerpp::Manager* manager, fingerpp::USBDeviceInfo*
                 manager,
                 info,
                 std::chrono::milliseconds(2000),
-                5);
-            return;
-        }
-        if (not reset_sensor_device(handle.get(), "open")) {
-            handle.reset();
-            manager->get_loop().task_new<RetryTask>(
-                manager,
-                info,
-                std::chrono::milliseconds(1000),
                 5);
             return;
         }

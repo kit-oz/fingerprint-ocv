@@ -89,10 +89,12 @@ struct FPCEvent
         FPP_StopSensor,
         FPP_FingerDown,
         FPP_Image,
-        FPP_EnrollVerifyStop
+        FPP_EnrollVerifyStop,
+        FPP_IdleTimeout
     } _type;
     struct fpc_event _ev;
     std::vector<FPCBuffer> _buffers{};
+    uint64_t _generation{0};
 };
 
 static void start(fingerpp::Manager* manager, fingerpp::USBDeviceInfo* info, USBDeviceHandle&& handle);
@@ -144,6 +146,41 @@ struct DeviceState
 //     }
 // };
 
+class IdleTimer : public AsyncRoutine {
+    Queue<std::queue<FPCEvent>>* _image_queue{};
+    uint64_t _generation{};
+    async::Sleep _sleep{};
+    Queue<std::queue<FPCEvent>>::Put _put_image{};
+
+public:
+    IdleTimer& operator()(
+        Queue<std::queue<FPCEvent>>* image_queue,
+        std::chrono::seconds timeout,
+        uint64_t generation)
+    {
+        _image_queue = image_queue;
+        _generation = generation;
+        _sleep(timeout);
+        async_start(&IdleTimer::wait);
+        return *this;
+    }
+
+protected:
+    Async handle_error(const error::Error&) override {
+        return async_return();
+    }
+
+    Async wait() {
+        return *this / _sleep / &IdleTimer::fire;
+    }
+
+    Async fire() {
+        FPCEvent event{FPCEvent::FPP_IdleTimeout, {}, {}};
+        event._generation = _generation;
+        return *this / _put_image(_image_queue, std::move(event)) / &IdleTimer::async_return;
+    }
+};
+
 class WorkerEnrollVerify : public AsyncRoutine {
     fingerpp::Manager* _manager{};
     DeviceState* _device_state{};
@@ -158,6 +195,10 @@ class WorkerEnrollVerify : public AsyncRoutine {
     bool _verify{};
     int _stage{};
     std::function<void()> _on_finish{};
+
+    TaskPtr _idle_timer{};
+    std::chrono::seconds _idle_timeout{0};
+    uint64_t _idle_generation{0};
 
     Queue<std::queue<FPCEvent>>::Put _put_event{};
     Queue<std::queue<FPCEvent>>::Get _get_image{};
@@ -190,6 +231,7 @@ public:
 
         _verify = verify;
         _stage = 0;
+        _idle_timeout = std::chrono::seconds(GET_OPTION(size_t, "idle-timeout"));
         _on_finish = std::move(on_finish);
 
         syslog(LOG_AUTH | LOG_INFO, "%s start: %s/%s", _verify ? "verify" : "enroll", user.c_str(), name.c_str());
@@ -199,7 +241,22 @@ public:
     }
 
 protected:
+    void reset_idle_timer() {
+        if (_idle_timer != nullptr) {
+            async_cancel(_idle_timer) >> JINX_IGNORE_RESULT;
+            _idle_timer.reset();
+        }
+        ++ _idle_generation;
+        if (_idle_timeout.count() > 0) {
+            _idle_timer = task_new<IdleTimer>(_image_queue, _idle_timeout, _idle_generation);
+        }
+    }
+
     void async_finalize() noexcept override {
+        if (_idle_timer != nullptr) {
+            async_cancel(_idle_timer) >> JINX_IGNORE_RESULT;
+            _idle_timer.reset();
+        }
         _get_image.reset();
         _put_event.reset();
         _fingerprint._name.clear();
@@ -231,6 +288,7 @@ protected:
         _device_state->_finger_needed = true;
         _device_state->_finger_present = false;
         _image_queue->reset();
+        reset_idle_timer();
         return *this / _put_event(_event_queue, FPCEvent{FPCEvent::FPP_StartSensor, {}, {}}) / &WorkerEnrollVerify::wait_image;
     }
 
@@ -240,8 +298,19 @@ protected:
 
     Async parse_image() { // NOLINT
         auto& event = _get_image.get_result();
-        if (event._type == FPCEvent::FPP_FingerDown) {
+        if (event._type == FPCEvent::FPP_IdleTimeout) {
+            if (event._generation != _idle_generation) {
+                return wait_image();
+            }
+            _idle_timer.reset();
+            _device_state->_finger_present = false;
+            _device_state->_finger_needed = true;
+            syslog(LOG_AUTH | LOG_INFO, "%s idle timeout (%zu s), disarming sensor",
+                   _verify ? "verify" : "enroll", _idle_timeout.count());
+            return *this / _put_event(_event_queue, FPCEvent{FPCEvent::FPP_StopSensor, {}, {}}) / &WorkerEnrollVerify::async_return;
+        } else if (event._type == FPCEvent::FPP_FingerDown) {
             _device_state->_finger_present = true;
+            reset_idle_timer();
             
         } else if (event._type == FPCEvent::FPP_Image) {
             std::vector<unsigned char> pixels{};
@@ -382,6 +451,9 @@ protected:
         dbus_message_iter_append_basic(&iter, DBUS_TYPE_BOOLEAN, &async_return);
         
         auto next_step = async_return == TRUE ? &WorkerEnrollVerify::stop : &WorkerEnrollVerify::wait_image;
+        if (async_return != TRUE) {
+            reset_idle_timer();
+        }
         
         return *this
             / _send_signal(_manager->get_dbus().get_connection(), signal)
@@ -425,6 +497,8 @@ class WorkerListen : public AsyncRoutine, private jinx::Queue2<std::queue<AsyncD
     QueueType* _message_queue{};
 
     std::string _rule{};
+    std::string _match_interface{};
+    std::string _match_member{};
 
     AsyncDBusMessage _pending_message{};
 
@@ -434,11 +508,15 @@ public:
     WorkerListen& operator ()(
         AsyncDBusConnection& conn,
         QueueType* queue,
-        const std::string& rule
+        const std::string& rule,
+        const std::string& match_interface = {},
+        const std::string& match_member = {}
     ) {
         _connection = conn;
         _message_queue = queue;
         _rule = rule;
+        _match_interface = match_interface;
+        _match_member = match_member;
 
         async_start(&WorkerListen::add_match);
         return *this;
@@ -498,8 +576,16 @@ public:
         if (dbus_message_get_type(msg) != DBUS_MESSAGE_TYPE_SIGNAL) {
             return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
         }
-        // TODO match rule
         auto* self = reinterpret_cast<WorkerListen*>(data);
+        const auto* iface = dbus_message_get_interface(msg);
+        const auto* member = dbus_message_get_member(msg);
+        if ((not self->_match_interface.empty()
+                and (iface == nullptr or self->_match_interface != iface))
+            or (not self->_match_member.empty()
+                and (member == nullptr or self->_match_member != member)))
+        {
+            return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+        }
         self->async_resume() >> JINX_IGNORE_RESULT;
         
         self->_pending_message.reset(msg);
@@ -527,6 +613,7 @@ class WorkerDevice : public AsyncDBusObject {
     TaskPtr _enroll_verify_task{};
     std::shared_ptr<bool> _verify_finished{};
     TaskPtr _name_owner_chaged_task{};
+    TaskPtr _sleep_listener_task{};
 
     std::string _device_name{};
     int _num_enroll_stages{};
@@ -605,6 +692,7 @@ public:
         });
 
         add_method("org.freedesktop.DBus", "NameOwnerChanged", "sss", &WorkerDevice::name_owner_changed);
+        add_method("org.freedesktop.login1.Manager", "PrepareForSleep", "b", &WorkerDevice::prepare_for_sleep);
 
         _device_name = device_id;
         _scan_type = "press";
@@ -625,6 +713,16 @@ public:
 
 protected:
 
+    Async init() override {
+        _sleep_listener_task = task_new<WorkerListen>(
+            _connection,
+            get_message_queue(),
+            "type='signal',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep");
+        return AsyncDBusObject::init();
+    }
+
     void async_finalize() noexcept override {
         _manager->unregister_device(_dbus_path);
         if (_enroll_verify_task != nullptr) {
@@ -634,6 +732,10 @@ protected:
         if (_name_owner_chaged_task != nullptr) {
             _name_owner_chaged_task->resume({}) >> JINX_IGNORE_RESULT;
             _name_owner_chaged_task.reset();
+        }
+        if (_sleep_listener_task != nullptr) {
+            _sleep_listener_task->resume({}) >> JINX_IGNORE_RESULT;
+            _sleep_listener_task.reset();
         }
         _verify_finished.reset();
         AsyncDBusObject::async_finalize();
@@ -913,6 +1015,36 @@ protected:
         return run();
     }
 
+    Async prepare_for_sleep() {
+        auto& msg = get_message();
+        DBusMessageIter args{};
+        dbus_bool_t suspending = FALSE;
+        if (dbus_message_iter_init(msg, &args) == FALSE
+            or dbus_message_iter_get_arg_type(&args) != DBUS_TYPE_BOOLEAN)
+        {
+            return run();
+        }
+        dbus_message_iter_get_basic(&args, &suspending);
+
+        if (suspending == FALSE) {
+            syslog(LOG_AUTH | LOG_INFO, "system resume: sensor ready");
+            return run();
+        }
+
+        syslog(LOG_AUTH | LOG_INFO, "system suspend: stopping sensor");
+        cleanup_finished_verify();
+        if (_enroll_verify_task != nullptr) {
+            async_cancel(_enroll_verify_task) >> JINX_IGNORE_RESULT;
+            _enroll_verify_task.reset();
+        }
+        _verify_finished.reset();
+        _device_state._finger_present = false;
+        _device_state._finger_needed = true;
+        return *this
+            / _put_image(_event_queue, FPCEvent{FPCEvent::FPP_StopSensor, {}, {}})
+            / &WorkerDevice::run;
+    }
+
     Async claim() {
         auto& msg = get_message();
         cleanup_finished_verify();
@@ -935,7 +1067,12 @@ protected:
         rule.append(sender);
         rule.append("'");
 
-        _name_owner_chaged_task = task_new<WorkerListen>(_connection, get_message_queue(), rule);
+        _name_owner_chaged_task = task_new<WorkerListen>(
+            _connection,
+            get_message_queue(),
+            rule,
+            "org.freedesktop.DBus",
+            "NameOwnerChanged");
 
         _claimed = true;
         _claimed_sender = sender;
@@ -2169,7 +2306,12 @@ protected:
         
         return *this 
             / _control_transfer(_handle, _control_buffer, std::chrono::seconds(10)) 
-            / &WorkerControl::get_event;
+            / &WorkerControl::sensor_disarmed;
+    }
+
+    Async sensor_disarmed() {
+        syslog(LOG_AUTH | LOG_INFO, "sensor disarmed");
+        return get_event();
     }
     
     Async get_kpi() {

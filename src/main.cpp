@@ -41,13 +41,14 @@ using namespace fingerpp;
 typedef AsyncImplement<libevent::EventEngineLibevent> async;
 typedef posix::AsyncIOPosix<libevent::EventEngineLibevent> asyncio;
 
-const std::array<Argument, 6> arguments
+const std::array<Argument, 7> arguments
 {{
     { "bus", "session", 1, 256, "dbus bus. 'system' or 'session'. default 'session'" },
     { "min-area", size_t(120000), size_t(1), size_t(0xFFFFFFFF), "min fingerprint area" },
     { "min-score", float(0.5), float(0.1), float(1.0), "min score" },
     { "data-path", "/var/lib/fprint", 1, 256, "data path" },
     { "filter-before-ssim", false, "filter image before MSSIM" },
+    { "idle-timeout", size_t(30), size_t(0), size_t(0xFFFFFFFF), "verify/enroll idle timeout in seconds (0 disables)" },
     { "debug", false, "debug" }
 }};
 

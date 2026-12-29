@@ -27,13 +27,11 @@ fi
 echo "Остановка fprintd.service..."
 systemctl stop fprintd.service || true
 
-# Бэкап (создаём только если бэкапа ещё нет)
-if [ ! -f "$BACKUP_PATH" ]; then
+# Бэкап текущей установленной версии
+if [ -f "$INSTALL_PATH" ]; then
     echo "Создание бэкапа..."
     cp "$INSTALL_PATH" "$BACKUP_PATH"
     echo "Бэкап: $BACKUP_PATH"
-else
-    echo "Бэкап уже существует: $BACKUP_PATH"
 fi
 
 # Копирование нового бинарника
@@ -49,19 +47,32 @@ systemctl daemon-reload
 echo "Запуск fprintd.service..."
 systemctl start fprintd.service
 
-# Проверка статуса
-sleep 2
-if systemctl is-active --quiet fprintd.service; then
-    echo ""
-    echo "=== Успешно обновлено ==="
-    echo "Логи: journalctl -u fprintd.service -f"
-else
-    echo ""
-    echo "=== ОШИБКА: сервис не запустился ==="
-    echo "Откат на бэкап..."
-    cp "$BACKUP_PATH" "$INSTALL_PATH"
-    systemctl start fprintd.service
-    echo "Откат выполнен. Логи:"
-    journalctl -u fprintd.service --no-pager -n 50
-    exit 1
-fi
+# Ждём, пока сервис стабильно продержится активным. systemd может
+# автоматически перезапустить процесс после короткого сбоя (например,
+# после обрыва USB/TLS при перезапуске).
+echo "Ожидание стабильного запуска..."
+stable=0
+for _ in $(seq 1 20); do
+    sleep 1
+    if systemctl is-active --quiet fprintd.service; then
+        stable=$((stable + 1))
+    else
+        stable=0
+    fi
+    if [ "$stable" -ge 3 ]; then
+        echo ""
+        echo "=== Успешно обновлено ==="
+        echo "Логи: journalctl -u fprintd.service -f"
+        exit 0
+    fi
+done
+
+echo ""
+echo "=== ОШИБКА: сервис не запустился стабильно ==="
+echo "Последние логи:"
+journalctl -u fprintd.service --no-pager -n 50
+echo "Откат на бэкап..."
+cp "$BACKUP_PATH" "$INSTALL_PATH"
+systemctl restart fprintd.service
+echo "Откат выполнен."
+exit 1
